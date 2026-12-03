@@ -826,6 +826,44 @@ func TestQuotaFailureMovesToAnotherAccount(t *testing.T) {
 	}
 }
 
+func TestQuotaFailureKeepsMovingUntilAnAccountAnswers(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(map[bool]string{false: "buffered", true: "stream"}[stream], func(t *testing.T) {
+			// a and b fail on quota before any output, so c answers.
+			fakeAccounts(t, `{"tok-a":"quota","tok-b":"quota","tok-c":"ok"}`)
+			b := newBridgeWith(t, nil, newTestSource(testAccount("a"), testAccount("b"), testAccount("c")))
+
+			resp := b.post(t, map[string]any{
+				"model":    "gemini-3.8-flash",
+				"stream":   stream,
+				"messages": userText("SCRIPT:account"),
+			})
+			expectStatus(t, resp, http.StatusOK)
+
+			if got := resp.Header.Get(accountHeader); got != "c" {
+				t.Fatalf("%s = %q, want c", accountHeader, got)
+			}
+
+			var text string
+			if stream {
+				text = streamedText(readSSE(t, resp.Body))
+			} else {
+				text = decodeJSON[messageResponse](t, resp).Content[0].Text
+			}
+
+			if text != "tok-c" {
+				t.Fatalf("answered by %q", text)
+			}
+
+			b.waitIdle(t)
+
+			if a, bb, cc := b.spawnedBy(t, "tok-a"), b.spawnedBy(t, "tok-b"), b.spawnedBy(t, "tok-c"); a != 1 || bb != 1 || cc != 1 {
+				t.Fatalf("agy started %d times on a, %d on b, %d on c", a, bb, cc)
+			}
+		})
+	}
+}
+
 func TestResponsesNameTheAccountThatRan(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(map[bool]string{false: "buffered", true: "stream"}[stream], func(t *testing.T) {

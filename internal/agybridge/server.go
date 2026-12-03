@@ -795,8 +795,14 @@ func (srv *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	end, err := s.drive(r.Context(), out, early.C)
 
 	// 4. An account failure before any output may move a fresh turn to another
-	// account, once.
-	if next := srv.retry(r.Context(), s, err, out, rl.continued); next != nil {
+	// account, and on from there until no account is free. The pool's size
+	// bounds the hops.
+	for range srv.pool.size() {
+		next := srv.retry(r.Context(), s, err, out, rl.continued)
+		if next == nil {
+			break
+		}
+
 		rl.denied += s.denied.Load() - deniedBefore
 		rl.cleanupFailed += s.cleanupFailed.Load()
 		s, deniedBefore = next, 0
@@ -1092,7 +1098,9 @@ func (srv *Server) startSession(
 // replay), only on an account failure (quota, rate, auth, verification, a
 // token that ran out), only while the client has seen nothing of it, and only
 // to an account free right now. The failed agy is gone before the new one
-// starts.
+// starts, and its account already settled (cooling or dead), so the caller
+// calls retry again on the next failure and the turn moves until no account is
+// free.
 func (srv *Server) retry(ctx context.Context, s *session, err error, out responder, continued bool) *session {
 	if err == nil || errors.Is(err, errClientGone) || continued || !s.spec.retryable || !out.pristine() {
 		return nil

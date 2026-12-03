@@ -231,6 +231,14 @@ func (p *pool) acquire(
 	}
 }
 
+// size is how many accounts the pool knows, listed or not.
+func (p *pool) size() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return len(p.accounts)
+}
+
 // pickLocked leases the best usable account, or reports the best state seen:
 // busy when some account only lacks a free slot, cooling with the earliest
 // time one cools off, else unusable.
