@@ -87,6 +87,14 @@ var (
 	// from Gemini 4 Neon after agy's own retries.
 	bannerStatus = regexp.MustCompile(`^⚠\s+[A-Z][A-Z_]+ \(code \d{3}\)`)
 
+	// bannerQuota is the quota notice whatever the group it names: `Individual
+	// quota reached. ...`, `Third-party quota reached. ...`, with or without the
+	// sign. Google rewords the group name, so that part is loose, but the notice
+	// must also carry its `Resets in` tail: the check runs on every chunk, and a
+	// reply that merely opens a line with `The quota reached.` would otherwise
+	// end as a 429 and cool a healthy account for hours.
+	bannerQuota = regexp.MustCompile(`(?s)^(?:⚠\s*)?[A-Za-z][\w-]*(?: [A-Za-z][\w-]*)? quota reached\.\s.*\bResets in \d`)
+
 	// retryAfterPattern finds a delay after a word such as retry, reset, delay
 	// or after: `retry in 12.5s`, `retryDelay: "30s"`, `quotaResetDelay`,
 	// `resets in 1h2m3s`, `after 40` (a bare count is seconds).
@@ -118,7 +126,7 @@ func classifyBanner(chunk string) *failure {
 	text := strings.TrimSpace(chunk)
 
 	if !slices.ContainsFunc(bannerPrefixes, func(prefix string) bool { return strings.HasPrefix(text, prefix) }) &&
-		!bannerStatus.MatchString(text) {
+		!bannerStatus.MatchString(text) && !bannerQuota.MatchString(text) {
 		return nil
 	}
 

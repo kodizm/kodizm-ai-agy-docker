@@ -137,6 +137,21 @@ func TestClassifyBanner(t *testing.T) {
 			kind:       kindQuota,
 			retryAfter: 4*time.Hour + 43*time.Minute + 23*time.Second,
 		},
+		{
+			// The thirdparty group's notice, the one a Claude model meets, as a client printed it (2026-12-03).
+			name:       "a third-party quota notice",
+			chunk:      "Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h51m29s.",
+			status:     http.StatusTooManyRequests,
+			kind:       kindQuota,
+			retryAfter: 4*time.Hour + 51*time.Minute + 29*time.Second,
+		},
+		{
+			name:       "a signed third-party quota notice",
+			chunk:      "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h51m29s.",
+			status:     http.StatusTooManyRequests,
+			kind:       kindQuota,
+			retryAfter: 4*time.Hour + 51*time.Minute + 29*time.Second,
+		},
 	}
 
 	for _, tt := range tests {
@@ -155,6 +170,11 @@ func TestClassifyBannerIgnoresOrdinaryText(t *testing.T) {
 		"The API error (code 429) means you are rate limited.",
 		"Your quota resets in 5h.",
 		"Individual quota reached is the text agy shows once a window is spent.",
+		"The quota reached its limit yesterday, so the job was paused.",
+		"The quota reached.",
+		"The quota reached",
+		"- Third-party quota reached.",
+		"API quota reached! Try again later.",
 		"",
 	} {
 		if got := classifyBanner(chunk); got != nil {
