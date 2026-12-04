@@ -685,6 +685,35 @@ func TestGeminiSchema(t *testing.T) {
 				`"type":"object"}`,
 		},
 		{
+			name: "a closed object naming no keys is opened",
+			schema: `{"type":"object","additionalProperties":false,"properties":{` +
+				`"query":{"type":"object","additionalProperties":false,"description":"Query parameters"},` +
+				`"body":{"type":["object","null"],"additionalProperties":false,"properties":{}}}}`,
+			want: `{"additionalProperties":false,"properties":{` +
+				`"body":{"properties":{},"type":["object","null"]},` +
+				`"query":{"description":"Query parameters","type":"object"}},"type":"object"}`,
+		},
+		{
+			name:   "a closed object in an array item is opened",
+			schema: `{"type":"array","items":{"type":"object","additionalProperties":false}}`,
+			want:   `{"items":{"type":"object"},"type":"array"}`,
+		},
+		{
+			name:   "a property named additionalProperties is a schema, not the keyword",
+			schema: `{"type":"object","properties":{"additionalProperties":{"type":"object","additionalProperties":false}}}`,
+			want:   `{"properties":{"additionalProperties":{"type":"object"}},"type":"object"}`,
+		},
+		{
+			name:   "a schema-valued additionalProperties stays, its closed keyless object opens",
+			schema: `{"type":"object","additionalProperties":{"type":"object","additionalProperties":false}}`,
+			want:   `{"additionalProperties":{"type":"object"},"type":"object"}`,
+		},
+		{
+			name:   "keyless closed objects under anyOf and $defs are opened",
+			schema: `{"anyOf":[{"type":"object","additionalProperties":false}],"$defs":{"m":{"type":"object","additionalProperties":false}}}`,
+			want:   `{"$defs":{"m":{"type":"object"}},"anyOf":[{"type":"object"}]}`,
+		},
+		{
 			name:   "array and enum rewrites in one schema",
 			schema: `{"type":"object","properties":{"ids":{"type":"array"},"n":{"type":"integer","enum":[1]}}}`,
 			want: `{"properties":{"ids":{"items":{},"type":"array"},` +
@@ -713,6 +742,11 @@ func TestGeminiSchemaLeavesAcceptedSchemasUntouched(t *testing.T) {
 		`{"type":"array","items":{}}`,
 		`{"type":"object","properties":{"type":{"type":"string"},"items":{"type":"integer"}}}`,
 		`{"const":{"type":"array"},"default":{"type":"array"},"examples":[{"type":"array"}]}`,
+		`{"type":"object","additionalProperties":false,"properties":{"q":{"type":"string"}}}`,
+		`{"type":"object","additionalProperties":false,"patternProperties":{"^x-":{"type":"string"}}}`,
+		`{"const":{"type":"object","additionalProperties":false}}`,
+		`{"type":"object","additionalProperties":true}`,
+		`{"dependentSchemas":{"additionalProperties":false}}`,
 		`{"type":"array"} trailing text`,
 		`not json`,
 	} {
