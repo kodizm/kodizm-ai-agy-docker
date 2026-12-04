@@ -500,7 +500,15 @@ func clientTools(defs []toolDef) []mcpTool {
 //   - an array that names no items ("items: missing field"): it gets an empty
 //     items schema, which Gemini takes and which allows any element.
 //
-// Both rewrites are valid JSON Schema, so they apply to every model the bridge
+// A third rewrite is for agy itself, which checks a call's arguments against
+// the schema before it hands the call over: an object closed with
+// additionalProperties false that names no property can only be empty, so
+// agy refuses every key the model sends ("additional properties 'q' not
+// allowed") and the client never sees the call. laravel/ai closes every
+// object it emits, so a free-form map such as a query or a JSON body arrives
+// closed; the rewrite drops the closing keyword there.
+//
+// All three rewrites are valid JSON Schema, so they apply to every model the bridge
 // serves, not only to Gemini. The copy agy sees is the only one changed: the
 // client keeps its own schema. A schema that needs no rewrite, or that is not
 // valid JSON, comes back byte for byte; it is the client's to get right.
@@ -515,8 +523,9 @@ func geminiSchema(schema json.RawMessage) json.RawMessage {
 
 	enums := rewriteEnums(root)
 	arrays := fillArrayItems(root)
+	objects := openKeylessObjects(root)
 
-	if !enums && !arrays {
+	if !enums && !arrays && !objects {
 		return schema
 	}
 
@@ -573,21 +582,58 @@ var schemaNameMaps = map[string]bool{
 
 // fillArrayItems walks a decoded schema, gives every array schema that names
 // no items an empty items schema in place and reports whether it changed
-// anything. A name map (properties) is not a schema itself and the data
-// keywords are not walked.
+// anything.
 func fillArrayItems(node any) bool {
-	return fillItems(node, false)
+	return walkSchemas(node, false, func(schema map[string]any) bool {
+		if _, ok := schema["items"]; ok || !declaresArray(schema["type"]) {
+			return false
+		}
+
+		schema["items"] = map[string]any{}
+
+		return true
+	})
 }
 
-// fillItems is fillArrayItems; names is true while node maps names to schemas.
-func fillItems(node any, names bool) bool {
+// openKeylessObjects walks a decoded schema, drops additionalProperties false
+// in place from every schema that names no property and no property pattern,
+// and reports whether it changed anything. A schema that lists its keys stays
+// closed: there the keyword is a real fence.
+func openKeylessObjects(node any) bool {
+	return walkSchemas(node, false, func(schema map[string]any) bool {
+		if closed, ok := schema["additionalProperties"].(bool); !ok || closed {
+			return false
+		}
+
+		if namesKeys(schema["properties"]) || namesKeys(schema["patternProperties"]) {
+			return false
+		}
+
+		delete(schema, "additionalProperties")
+
+		return true
+	})
+}
+
+// namesKeys reports whether a properties or patternProperties value names at
+// least one key.
+func namesKeys(value any) bool {
+	keys, ok := value.(map[string]any)
+
+	return ok && len(keys) > 0
+}
+
+// walkSchemas calls visit on every schema inside node and reports whether any
+// call changed something. names is true while node maps names to schemas: a
+// name map (properties) is not a schema itself, and the data keywords
+// (schemaValues) are not walked.
+func walkSchemas(node any, names bool, visit func(map[string]any) bool) bool {
 	changed := false
 
 	switch n := node.(type) {
 	case map[string]any:
-		if _, ok := n["items"]; !names && !ok && declaresArray(n["type"]) {
-			n["items"] = map[string]any{}
-			changed = true
+		if !names {
+			changed = visit(n)
 		}
 
 		for key, child := range n {
@@ -595,11 +641,11 @@ func fillItems(node any, names bool) bool {
 				continue
 			}
 
-			changed = fillItems(child, !names && schemaNameMaps[key]) || changed
+			changed = walkSchemas(child, !names && schemaNameMaps[key], visit) || changed
 		}
 	case []any:
 		for _, child := range n {
-			changed = fillItems(child, false) || changed
+			changed = walkSchemas(child, false, visit) || changed
 		}
 	}
 
