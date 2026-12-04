@@ -704,6 +704,16 @@ func TestGeminiSchema(t *testing.T) {
 			want:   `{"properties":{"additionalProperties":{"type":"object"}},"type":"object"}`,
 		},
 		{
+			name:   "a schema-valued additionalProperties stays, its closed keyless object opens",
+			schema: `{"type":"object","additionalProperties":{"type":"object","additionalProperties":false}}`,
+			want:   `{"additionalProperties":{"type":"object"},"type":"object"}`,
+		},
+		{
+			name:   "keyless closed objects under anyOf and $defs are opened",
+			schema: `{"anyOf":[{"type":"object","additionalProperties":false}],"$defs":{"m":{"type":"object","additionalProperties":false}}}`,
+			want:   `{"$defs":{"m":{"type":"object"}},"anyOf":[{"type":"object"}]}`,
+		},
+		{
 			name:   "array and enum rewrites in one schema",
 			schema: `{"type":"object","properties":{"ids":{"type":"array"},"n":{"type":"integer","enum":[1]}}}`,
 			want: `{"properties":{"ids":{"items":{},"type":"array"},` +
@@ -735,6 +745,8 @@ func TestGeminiSchemaLeavesAcceptedSchemasUntouched(t *testing.T) {
 		`{"type":"object","additionalProperties":false,"properties":{"q":{"type":"string"}}}`,
 		`{"type":"object","additionalProperties":false,"patternProperties":{"^x-":{"type":"string"}}}`,
 		`{"const":{"type":"object","additionalProperties":false}}`,
+		`{"type":"object","additionalProperties":true}`,
+		`{"dependentSchemas":{"additionalProperties":false}}`,
 		`{"type":"array"} trailing text`,
 		`not json`,
 	} {

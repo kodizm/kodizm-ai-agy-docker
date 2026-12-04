@@ -505,7 +505,7 @@ func clientTools(defs []toolDef) []mcpTool {
 // additionalProperties false that names no property can only be empty, so
 // agy refuses every key the model sends ("additional properties 'q' not
 // allowed") and the client never sees the call. laravel/ai closes every
-// object it emits, so a free-form map such as a query or a JSON body arrives
+// nested object it emits, so a free-form map such as a query or a JSON body arrives
 // closed; the rewrite drops the closing keyword there.
 //
 // All three rewrites are valid JSON Schema, so they apply to every model the bridge
@@ -576,6 +576,8 @@ var schemaValues = map[string]bool{
 var schemaNameMaps = map[string]bool{
 	"$defs":             true,
 	"definitions":       true,
+	"dependencies":      true,
+	"dependentSchemas":  true,
 	"patternProperties": true,
 	"properties":        true,
 }
