@@ -146,6 +146,21 @@ func TestClassifyBanner(t *testing.T) {
 			retryAfter: 4*time.Hour + 51*time.Minute + 29*time.Second,
 		},
 		{
+			// The wording of 2026-12-12: a window name, "usage limit" instead of "quota".
+			name:       "a five-hour usage limit notice",
+			chunk:      "\n⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h49m16s.\n",
+			status:     http.StatusTooManyRequests,
+			kind:       kindQuota,
+			retryAfter: 4*time.Hour + 49*time.Minute + 16*time.Second,
+		},
+		{
+			name:       "a weekly usage limit notice",
+			chunk:      "⚠ Weekly Gemini usage limit reached. Switch to another model or wait for your limit to reset. Resets in 51h0m0s.",
+			status:     http.StatusTooManyRequests,
+			kind:       kindQuota,
+			retryAfter: 51 * time.Hour,
+		},
+		{
 			name:       "a signed third-party quota notice",
 			chunk:      "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h51m29s.",
 			status:     http.StatusTooManyRequests,
@@ -175,6 +190,12 @@ func TestClassifyBannerIgnoresOrdinaryText(t *testing.T) {
 		"The quota reached",
 		"- Third-party quota reached.",
 		"API quota reached! Try again later.",
+		"The 5-hour usage limit reached 100% yesterday. Resets in 4h.",
+		"Rate limits: the usage limit reached.\nSee the docs, it Resets in 4h.",
+		"Agy prints Third-party quota reached. Please upgrade. Resets in 4h.",
+		"Yes the free tier quota reached. Resets in 3 hours according to the dashboard.",
+		"In this case the API quota reached. The fix below parses it.\n\n```go\n// Resets in 5m\n```",
+		"Your monthly usage limit reached. Once it Resets in 30 days you can continue.",
 		"",
 	} {
 		if got := classifyBanner(chunk); got != nil {
