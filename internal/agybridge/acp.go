@@ -88,12 +88,16 @@ var (
 	bannerStatus = regexp.MustCompile(`^⚠\s+[A-Z][A-Z_]+ \(code \d{3}\)`)
 
 	// bannerQuota is the quota notice whatever the group it names: `Individual
-	// quota reached. ...`, `Third-party quota reached. ...`, with or without the
-	// sign. Google rewords the group name, so that part is loose, but the notice
-	// must also carry its `Resets in` tail: the check runs on every chunk, and a
-	// reply that merely opens a line with `The quota reached.` would otherwise
-	// end as a 429 and cool a healthy account for hours.
-	bannerQuota = regexp.MustCompile(`(?s)^(?:⚠\s*)?[A-Za-z][\w-]*(?: [A-Za-z][\w-]*)? quota reached\.\s.*\bResets in \d`)
+	// quota reached. ...`, `Third-party quota reached. ...`, and since 2026-12-12
+	// `5-hour third-party usage limit reached. ...`, with or without the sign.
+	// Google rewords the group name and the noun, so that part is loose, but the
+	// notice must also carry its `Resets in` tail as a real duration (`4h49m16s`):
+	// the check runs on every chunk, and a reply that merely opens a line with
+	// `The quota reached.` or quotes the notice would otherwise end as a 429 and
+	// cool a healthy account for hours. The group name is at most two words.
+	bannerQuota = regexp.MustCompile(
+		`(?s)^(?:⚠\s*)?[\w-]+(?: [\w-]+)? (?:quota|usage limit) reached\.\s.*\bResets in (?:\d+(?:\.\d+)?(?:ms|h|m|s))+`,
+	)
 
 	// retryAfterPattern finds a delay after a word such as retry, reset, delay
 	// or after: `retry in 12.5s`, `retryDelay: "30s"`, `quotaResetDelay`,
@@ -148,7 +152,7 @@ func classifyText(text string) failure {
 		f.Kind = kindVerification
 	case containsAny(lower, "authentication required", "unauthenticated", "invalid_grant") || hasStatus(lower, "401"):
 		f.Kind = kindAuth
-	case containsAny(lower, "resource_exhausted", "quota"):
+	case containsAny(lower, "resource_exhausted", "quota", "usage limit reached"):
 		f.Status, f.Kind = http.StatusTooManyRequests, kindQuota
 	case hasStatus(lower, "429"):
 		f.Status, f.Kind = http.StatusTooManyRequests, kindRate
