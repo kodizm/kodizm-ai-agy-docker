@@ -45,19 +45,22 @@ var (
 	extraLevels    = []string{levelLow, levelMedium, levelHigh, levelXHigh}
 )
 
-// catalogue is what the bridge advertises by default: the models agy 1.6.1
-// lists for an AI Pro account (`agy models`), with the thinking levels it
-// takes for each (Neon, Helium and Hydrogen add Extra High, `xhigh`). Gemini 4
-// Argon and 3.8 Flash are left out on purpose: Google serves them to
-// Enterprise only, so an advertised one would fail on a Pro pool. An
-// Enterprise pool lists them in AGY_BRIDGE_MODELS.
+// catalogue is what the bridge advertises by default, with the thinking
+// levels agy takes for each (Neon, Helium and Hydrogen add Extra High,
+// `xhigh`). Carbon and Helium are what agy 1.6.1 adds for an AI Pro account.
+// Argon, 3.8 Flash and gpt-oss stay listed although a Pro account may no
+// longer get them: a listed model agy refuses fails openly, while an unlisted
+// one would run silently on the default model under the requested name.
 var catalogue = []baseModel{
+	{id: "gemini-4-argon", displayName: "Gemini 4 Argon", levels: standardLevels},
 	{id: "gemini-4-neon", displayName: "Gemini 4 Neon", levels: extraLevels},
 	{id: "gemini-4-carbon", displayName: "Gemini 4 Carbon", levels: standardLevels},
 	{id: "gemini-helium", displayName: "Gemini Helium", levels: extraLevels},
 	{id: "gemini-4-hydrogen", displayName: "Gemini 4 Hydrogen", levels: extraLevels},
+	{id: "gemini-3.8-flash", displayName: "Gemini 3.8 Flash", levels: standardLevels},
 	{id: "claude-opus-5-5", displayName: "Claude Opus 5.5", levels: standardLevels},
 	{id: "claude-sonnet-5-5", displayName: "Claude Sonnet 5.5", levels: standardLevels},
+	{id: "gpt-oss-120b", displayName: "GPT-OSS 120B", levels: []string{levelMedium}},
 }
 
 // lookupModel finds a base model in the catalogue; a configured id agy may

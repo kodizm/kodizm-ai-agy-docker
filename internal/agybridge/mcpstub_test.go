@@ -378,7 +378,8 @@ func TestMCPStubCutsLongResultsIntoReadMoreParts(t *testing.T) {
 // A client tool named read_more carries the client's description, so the
 // stub forwards it like any other tool.
 func TestMCPStubForwardsTheClientsReadMore(t *testing.T) {
-	bridge := &outputBridge{outputs: map[string]string{"own": "the client's answer"}}
+	long := strings.Repeat("a long line of the client's answer\n", 1000)
+	bridge := &outputBridge{outputs: map[string]string{"own": "the client's answer", "long": long}}
 
 	tools, err := json.Marshal(clientTools([]toolDef{{Name: "read_more", Description: "Client's own"}}))
 	if err != nil {
@@ -390,8 +391,12 @@ func TestMCPStubForwardsTheClientsReadMore(t *testing.T) {
 
 	assertCallResult(t, h.read(t), 1, "the client's answer", false)
 
-	if got := bridge.forwarded(); !slices.Equal(got, []string{"read_more"}) {
-		t.Fatalf("forwarded %v, want the client's read_more", got)
+	// With no read_more of the bridge's to read parts with, a long result goes whole.
+	h.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_more","arguments":{"kind":"long"}}}`)
+	assertCallResult(t, h.read(t), 2, long, false)
+
+	if got := bridge.forwarded(); !slices.Equal(got, []string{"read_more", "read_more"}) {
+		t.Fatalf("forwarded %v, want the client's read_more twice", got)
 	}
 }
 

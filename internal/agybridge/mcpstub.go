@@ -213,6 +213,12 @@ func (s *mcpStub) call(ctx context.Context, params json.RawMessage) callToolResu
 		result = toolResult{Text: "bridge error: " + err.Error(), IsError: true}
 	}
 
+	// Without the bridge's read_more there is nothing to read a cut part
+	// with, so the result goes whole and agy cuts it as before.
+	if !s.ownReadMore {
+		return textResult(result.Text, result.IsError)
+	}
+
 	return textResult(s.held.first(result.Text), result.IsError)
 }
 
@@ -379,7 +385,9 @@ func cutPart(text, handle string, total int) (part, rest string) {
 
 	shown := total - len(text) + end
 
-	return text[:end] + "\n" + cutNotice(handle, shown, total-shown, total), text[end:]
+	// The clone lets the parts already shown go: a substring would keep the
+	// whole result alive past what maxHeldBytes counts.
+	return text[:end] + "\n" + cutNotice(handle, shown, total-shown, total), strings.Clone(text[end:])
 }
 
 func cutNotice(handle string, shown, left, total int) string {
