@@ -170,7 +170,9 @@ func TestAgentWarnsWhenAgySpillsAToolResult(t *testing.T) {
 		t.Fatalf("warned on a whole result:\n%s", logs)
 	}
 
-	a.update(json.RawMessage(`{"update":{"sessionUpdate":"tool_call_update","rawOutput":` +
+	// agy 1.6.1 sends a tool_call_update's content as an array of blocks.
+	a.update(json.RawMessage(`{"update":{"sessionUpdate":"tool_call_update",` +
+		`"content":[{"type":"content","content":{"type":"text","text":"part"}}],"rawOutput":` +
 		`{"content":"part\nThe output was truncated (20000 bytes, 400 lines). You can find the full output ` +
 		`in a file at /home/x/steps/5/output.txt."}}}`))
 
