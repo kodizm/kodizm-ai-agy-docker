@@ -683,14 +683,44 @@ func TestUsedUpdatesReportEachResponsesOwnModelCalls(t *testing.T) {
 	_, _, stop, use = b.turn(t, false,
 		append(first, assistantCalls("", calls), toolResultMessage(map[string]string{calls[0].id: "body"})))
 
-	if stop != "end_turn" || use != (usage{InputTokens: 1200, OutputTokens: 70}) {
-		t.Fatalf("end_turn: stop %q, usage %+v; want the second call's 1200 and agy's output", stop, use)
+	if stop != "end_turn" || use != (usage{InputTokens: 1130, OutputTokens: 70}) {
+		t.Fatalf("end_turn: stop %q, usage %+v; want agy's 2200 less the 1000 reported, output apart", stop, use)
 	}
 
 	b.waitIdle(t)
 
-	if line := logLine(logs, `outcome="end_turn"`); !strings.Contains(line, " reported=in:1200,out:70 ") {
+	if line := logLine(logs, `outcome="end_turn"`); !strings.Contains(line, " reported=in:1130,out:70 ") {
 		t.Fatalf("want the second call's usage in the request line:\n%s", line)
+	}
+}
+
+// An update with used alone after a running total adds nothing: the running total already counts its call.
+func TestUsedAfterARunningTotalIsIgnored(t *testing.T) {
+	var s session
+
+	s.onUsage(usageUpdate{total: &agyUsage{InputTokens: 1000, OutputTokens: 20, TotalTokens: 1020}})
+	s.onUsage(usageUpdate{used: 1020})
+
+	if got, ok := s.usageDelta(nil); !ok || got != (agyUsage{InputTokens: 1000, OutputTokens: 20, TotalTokens: 1020}) {
+		t.Fatalf("delta = %+v, %t; want the running total alone", got, ok)
+	}
+}
+
+// agy's total wins over a smaller sum of used counts, with its cache reads as input and its output apart.
+func TestUsedSumSquaresWithAgysTotal(t *testing.T) {
+	var s session
+
+	s.onUsage(usageUpdate{used: 500})
+
+	if got, ok := s.usageDelta(nil); !ok || got != (agyUsage{InputTokens: 500, TotalTokens: 500}) {
+		t.Fatalf("first delta = %+v, %t", got, ok)
+	}
+
+	final := agyUsage{InputTokens: 300, CachedReadTokens: 900, OutputTokens: 40, TotalTokens: 1240}
+	want := agyUsage{InputTokens: 700, OutputTokens: 40, TotalTokens: 740}
+
+	if got, ok := s.usageDelta(&final); !ok || got != want {
+		t.Fatalf("end delta = %+v, %t; want %+v", got, ok, want)
 	}
 }
 

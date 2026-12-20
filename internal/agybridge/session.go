@@ -589,8 +589,9 @@ func (s *session) onToolCall() {
 }
 
 // onUsage keeps agy's running total when the update carries one, else adds
-// the call's used count to a total of input. agy sends one kind or the other
-// for every update of a version, so the two never mix in one turn.
+// the call's used count to a total of input. Once a running total came, an
+// update with used alone is ignored: the running total already counts its
+// call, and a sum of used counts must never be mixed into it.
 func (s *session) onUsage(update usageUpdate) {
 	s.usageMu.Lock()
 	defer s.usageMu.Unlock()
@@ -598,6 +599,10 @@ func (s *session) onUsage(update usageUpdate) {
 	if update.total != nil {
 		s.seenUsage, s.usageSeen, s.fromUsed = *update.total, true, false
 
+		return
+	}
+
+	if s.usageSeen && !s.fromUsed {
 		return
 	}
 
@@ -629,9 +634,11 @@ func (s *session) usageDelta(final *agyUsage) (agyUsage, bool) {
 	current := s.seenUsage
 	if final != nil {
 		// A sum of used counts holds every call's context, cache reads
-		// included, as input, and each call's output too: agy's own total is
-		// put in that shape first, or its cache reads would count twice.
+		// included, and every call's output as input. agy's own total is put
+		// in that shape first, or its cache reads would count twice, and its
+		// output moves out of the input, or it would count twice too.
 		if s.fromUsed {
+			current.InputTokens = max(0, current.InputTokens-final.OutputTokens)
 			final = &agyUsage{
 				InputTokens:   final.InputTokens + final.CachedReadTokens + final.CachedWriteTokens,
 				OutputTokens:  final.OutputTokens,
