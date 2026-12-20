@@ -727,15 +727,18 @@ func toolNames(tools []mcpTool) []string {
 }
 
 // toolResults returns the tool_result blocks of the last user message, and
-// whether that message carries anything else worth reading (a note, an
-// image) or a result carries an attachment agy might take as a block. A held
-// turn can only take the results as text, so extra content means the
-// conversation has to be replayed instead.
+// whether that message carries media beside them (an image, a document) or a
+// result carries an attachment agy might take as a block. A held turn can only
+// take the results as text, so extra content means the conversation has to be
+// replayed instead.
 //
-// Claude Code follows a tool result with system messages of its own (a token
-// budget reminder, hook context), so the user message is looked for beneath
-// them. Their text goes to the held turn after the last result, where the
-// model would have read it, instead of costing the turn a replay.
+// Claude Code puts text beside a tool result (the body of a skill its Skill
+// tool loaded, a system reminder, what the user typed while the tool ran) and
+// follows it with system messages of its own (a token budget reminder, hook
+// context), so the user message is looked for beneath them. That text goes to
+// the held turn after the last result, the message's own first, where the
+// model would have read it, instead of costing the turn a replay of the whole
+// conversation.
 func toolResults(messages []message) ([]deliveredResult, bool, error) {
 	end := len(messages)
 
@@ -765,14 +768,23 @@ func toolResults(messages []message) ([]deliveredResult, bool, error) {
 
 	var (
 		results []deliveredResult
+		texts   []string
 		r       promptRenderer
 	)
 
 	extra := false
 
 	for _, b := range blocks {
+		if b.Type == "text" {
+			if strings.TrimSpace(b.Text) != "" {
+				texts = append(texts, b.Text)
+			}
+
+			continue
+		}
+
 		if b.Type != "tool_result" {
-			extra = extra || b.Type != "text" || strings.TrimSpace(b.Text) != ""
+			extra = true
 
 			continue
 		}
@@ -793,7 +805,7 @@ func toolResults(messages []message) ([]deliveredResult, bool, error) {
 		})
 	}
 
-	if len(results) > 0 && len(notes) > 0 {
+	if notes = append(texts, notes...); len(results) > 0 && len(notes) > 0 {
 		last := &results[len(results)-1].result
 		last.Text = strings.TrimRight(last.Text, "\n") + "\n\n" + strings.Join(notes, "\n\n")
 	}

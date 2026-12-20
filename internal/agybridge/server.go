@@ -613,6 +613,9 @@ type requestLog struct {
 	attempts  int
 	affinity  string
 	continued bool
+	// extra marks tool results replayed because media a held turn cannot take
+	// came beside or inside them.
+	extra bool
 	// toolsGrew marks a held turn ended because the request brought a tool
 	// agy never listed for it.
 	toolsGrew bool
@@ -667,13 +670,13 @@ func (l *requestLog) write() {
 
 	log.Printf(
 		"%s model=%q agy_model=%q level=%s messages=%d tools=%d scrub_hits=%d session=%s "+
-			"account=%s attempts=%d affinity=%s continued=%t "+
+			"account=%s attempts=%d affinity=%s continued=%t extra=%t "+
 			"tools_grew=%t token_near_expiry=%t orphan_results=%d denied=%d clean=%t cleanup_failed=%d "+
 			"agy_tool_calls=%d agy_usage=in:%d,out:%d,cr:%d,cw:%d,th:%d,total:%d reported=in:%d,out:%d outcome=%q "+
 			"reason=%s body_bytes=%d system_bytes=%d prompt_bytes=%d shrunk=%t tool_choice=%q max_tokens=%d "+
 			"seconds=%.2f",
 		l.id, l.model, l.agyModel, l.level, l.messages, l.tools, l.scrubHits, l.session,
-		account, l.attempts, affinity, l.continued,
+		account, l.attempts, affinity, l.continued, l.extra,
 		l.toolsGrew, l.tokenNearExpiry, l.orphans, l.denied, l.clean, l.cleanupFailed,
 		l.agyToolCalls,
 		u.InputTokens, u.OutputTokens, u.CachedReadTokens, u.CachedWriteTokens, u.ThoughtTokens, u.TotalTokens,
@@ -853,7 +856,8 @@ func (srv *Server) openTurn(ctx context.Context, req *messagesRequest, rl *reque
 
 	// A request that says no tool may be called runs without the client's tools, so the model can only answer
 	// in text.
-	if forbidsTools(req.Messages) {
+	forbidden := forbidsTools(req.Messages)
+	if forbidden {
 		tools = nil
 	}
 
@@ -865,18 +869,21 @@ func (srv *Server) openTurn(ctx context.Context, req *messagesRequest, rl *reque
 	}
 
 	if len(results) > 0 {
-		// A note beside the results is something the held turn can never
-		// read, and a tool agy did not list when the turn opened (one Claude
-		// Code loaded through ToolSearch) is one it can never call, and an agy
-		// whose access-only token is about to run out cannot refresh it: end
-		// that turn and replay with the current tools, note included, in a
-		// session that takes a fresh token.
+		// Media beside or inside the results is something the held turn can
+		// never take, a tool agy did not list when the turn opened (one Claude
+		// Code loaded through ToolSearch) is one it can never call, an agy
+		// whose access-only token is about to run out cannot refresh it, and a
+		// held turn keeps the tools it opened with, so results that may not be
+		// followed by a call (the compaction's reminder beside them) cannot
+		// ride it: end that turn and replay with the current tools, media
+		// included, in a session that takes a fresh token.
+		rl.extra = extra
 		owners := srv.reg.owners(results)
 		rl.toolsGrew = !extra && slices.ContainsFunc(owners, func(s *session) bool { return s.lacksAnyOf(tools) })
 		rl.tokenNearExpiry = !extra && !rl.toolsGrew &&
 			slices.ContainsFunc(owners, func(s *session) bool { return s.lease.nearExpiry() })
 
-		if extra || rl.toolsGrew || rl.tokenNearExpiry {
+		if extra || forbidden || rl.toolsGrew || rl.tokenNearExpiry {
 			if err := endTurns(ctx, owners); err != nil {
 				return nil, err
 			}
