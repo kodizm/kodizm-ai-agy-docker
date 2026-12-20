@@ -771,13 +771,14 @@ func TestToolResults(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The note beside the results rides the last one, where the held turn reads it.
 	want := []deliveredResult{
 		{id: "toolu_a", result: toolResult{Text: "ok"}},
-		{id: "toolu_b", result: toolResult{Text: "no", IsError: true}},
+		{id: "toolu_b", result: toolResult{Text: "no\n\nnote", IsError: true}},
 	}
 
-	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || !extra {
-		t.Fatalf("toolResults = %+v, %t; want %+v, true", got, extra, want)
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || extra {
+		t.Fatalf("toolResults = %+v, %t; want %+v, false", got, extra, want)
 	}
 
 	assistantLast := append(messages, message{Role: "assistant", Content: json.RawMessage(`"done"`)})
@@ -806,6 +807,30 @@ func TestToolResultsLookPastTrailingSystemMessages(t *testing.T) {
 		}
 
 		want := deliveredResult{id: "toolu_a", result: toolResult{Text: "body\n\nfirst note\n\nsecond note"}}
+		if len(got) != 1 || got[0] != want || extra {
+			t.Fatalf("toolResults = %+v, %t; want %+v, false", got, extra, want)
+		}
+	})
+
+	// Claude Code's Skill tool answers with a result and the skill body beside it in the same message.
+	t.Run("text beside the results comes before the system notes", func(t *testing.T) {
+		got, extra, err := toolResults([]message{
+			{Role: "user", Content: json.RawMessage(`[
+				{"type": "tool_result", "tool_use_id": "toolu_a", "content": "Launching skill: release-notes"},
+				{"type": "text", "text": "Base directory for this skill"},
+				{"type": "text", "text": " "},
+				{"type": "text", "text": "<system-reminder>a reminder</system-reminder>"}
+			]`)},
+			reminder("a system note"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		want := deliveredResult{id: "toolu_a", result: toolResult{
+			Text: "Launching skill: release-notes\n\nBase directory for this skill\n\n" +
+				"<system-reminder>a reminder</system-reminder>\n\na system note",
+		}}
 		if len(got) != 1 || got[0] != want || extra {
 			t.Fatalf("toolResults = %+v, %t; want %+v, false", got, extra, want)
 		}
@@ -850,8 +875,13 @@ func TestToolResultsExtraContent(t *testing.T) {
 			content: `[{"type": "tool_result", "tool_use_id": "a", "content": "ok"}, {"type": "text", "text": " \n"}]`,
 		},
 		{
+			// The note rides the last result.
 			name:    "a note beside results",
 			content: `[{"type": "tool_result", "tool_use_id": "a"}, {"type": "text", "text": "Stop, do Y."}]`,
+		},
+		{
+			name:    "a pdf beside results",
+			content: `[{"type": "tool_result", "tool_use_id": "a"}, {"type": "document", "source": ` + pdfSource + `}]`,
 			extra:   true,
 		},
 		{

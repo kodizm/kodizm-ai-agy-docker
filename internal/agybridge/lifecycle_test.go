@@ -20,20 +20,54 @@ import (
 	"time"
 )
 
-func TestContinuationWithExtraContentReplays(t *testing.T) {
+// Claude Code puts text beside a tool result in the same message: the body of a skill its Skill tool loaded, a
+// system reminder, an instruction the user typed while the tool ran. The held turn reads it after the result
+// instead of paying a replay of the whole conversation.
+func TestTextBesideToolResultsResumesTheHeldTurn(t *testing.T) {
+	logs := captureLog(t)
+	b := newBridge(t, nil)
+	first := userText("SCRIPT:tool")
+
+	_, calls, _, _ := b.turn(t, false, first)
+
+	last := toolResultMessage(map[string]string{calls[0].id: "Launching skill: release-notes"})
+	last["content"] = append(last["content"].([]map[string]any), map[string]any{
+		"type": "text",
+		"text": "Base directory for this skill",
+	})
+
+	text, _, stop, _ := b.turn(t, false, append(first, assistantCalls("Let me look.", calls), last))
+
+	if text != "Tool said: Launching skill: release-notes\n\nBase directory for this skill" || stop != "end_turn" {
+		t.Fatalf("continuation answered %q, stop %q", text, stop)
+	}
+
+	if n := b.spawned(t); n != 1 {
+		t.Fatalf("agy started %d times, want once for the whole turn", n)
+	}
+
+	b.waitIdle(t)
+
+	line := logLine(logs, `outcome="end_turn"`)
+	if !strings.Contains(line, " continued=true ") || !strings.Contains(line, " extra=false ") {
+		t.Fatalf("want a plain continuation in the request line:\n%s", line)
+	}
+}
+
+func TestContinuationWithAnImageBesideResultsReplays(t *testing.T) {
+	logs := captureLog(t)
 	b := newBridge(t, nil)
 	first := userText("SCRIPT:tool")
 
 	_, calls, _, _ := b.turn(t, false, first)
 	parked := livePIDs(t)
 
-	// The user interrupts: the last message carries a new instruction beside
-	// the result, which the held turn could never see.
+	// The user pastes a screenshot while the tool runs: a held turn takes text only, so the conversation is replayed.
 	last := toolResultMessage(map[string]string{calls[0].id: "file body"})
-	last["content"] = append(last["content"].([]map[string]any), map[string]any{
-		"type": "text",
-		"text": "Stop. SCRIPT:prompt new instruction",
-	})
+	last["content"] = append(last["content"].([]map[string]any),
+		map[string]any{"type": "text", "text": "Stop. SCRIPT:prompt new instruction"},
+		map[string]any{"type": "image", "source": json.RawMessage(pngSource)},
+	)
 
 	text, _, stop, _ := b.turn(t, false, append(first, assistantCalls("Let me look.", calls), last))
 
@@ -60,6 +94,11 @@ func TestContinuationWithExtraContentReplays(t *testing.T) {
 	})
 
 	b.waitIdle(t)
+
+	if line := logLine(logs, `outcome="end_turn"`); !strings.Contains(line, " continued=false ") ||
+		!strings.Contains(line, " extra=true ") {
+		t.Fatalf("want an extra replay in the request line:\n%s", line)
+	}
 }
 
 var webFetchTool = map[string]any{"name": "web_fetch", "input_schema": map[string]any{"type": "object"}}
