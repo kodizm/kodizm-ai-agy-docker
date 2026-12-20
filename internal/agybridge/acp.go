@@ -221,9 +221,8 @@ type agent struct {
 	// onToolCall runs for every tool call agy starts itself (its own web
 	// search among them) or hands to the client.
 	onToolCall func()
-	// onUsage receives the running usage total of the prompt agy reports in a
-	// usage_update after each model call.
-	onUsage func(agyUsage)
+	// onUsage receives each usage_update agy sends after a model call.
+	onUsage func(usageUpdate)
 
 	// prompts is what agy takes in a prompt, read by initialize.
 	prompts promptCapabilities
@@ -356,7 +355,7 @@ func startAgent(
 	onChunk func(string),
 	onPermission func(permissionRequest) string,
 	onToolCall func(),
-	onUsage func(agyUsage),
+	onUsage func(usageUpdate),
 ) (*agent, error) {
 	args := append(append([]string{"acp"}, extraArgs...), "--disable-telemetry")
 
@@ -669,8 +668,12 @@ func (a *agent) update(params json.RawMessage) {
 			Content       struct {
 				Text string `json:"text"`
 			} `json:"content"`
+			// Used is, on a usage_update, the tokens of the model call just
+			// made: its context plus its output.
+			Used int `json:"used"`
 			// Meta carries, on a usage_update, the running total of the
-			// prompt's model calls (agy 1.5.14).
+			// prompt's model calls (agy 1.6.1; 1.5.14 sends the update
+			// without it).
 			Meta struct {
 				Antigravity struct {
 					TurnUsage *agyUsage `json:"turnUsage"`
@@ -695,9 +698,18 @@ func (a *agent) update(params json.RawMessage) {
 		a.onChunk(p.Update.Content.Text)
 	case p.Update.SessionUpdate == "tool_call":
 		a.onToolCall()
-	case p.Update.SessionUpdate == "usage_update" && p.Update.Meta.Antigravity.TurnUsage != nil:
-		a.onUsage(*p.Update.Meta.Antigravity.TurnUsage)
+	case p.Update.SessionUpdate == "usage_update" &&
+		(p.Update.Meta.Antigravity.TurnUsage != nil || p.Update.Used > 0):
+		a.onUsage(usageUpdate{total: p.Update.Meta.Antigravity.TurnUsage, used: p.Update.Used})
 	}
+}
+
+// usageUpdate is one usage_update: total, the prompt's running total (agy
+// 1.6.1), or nil when agy sent only used, the tokens of the one model call
+// just made (agy 1.5.14, whose updates carry nothing else).
+type usageUpdate struct {
+	total *agyUsage
+	used  int
 }
 
 func (a *agent) deliver(m rpcMessage) {
