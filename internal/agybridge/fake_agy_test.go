@@ -796,7 +796,7 @@ func (f *fakeAgy) prompt(id json.RawMessage, prompt string) {
 		f.chunk("cut")
 		f.end(id, "max_tokens", 3, 4)
 	case "toolusage":
-		// Measured on agy 1.5.14: each model call is followed by a usage_update with the prompt's running total,
+		// Measured on agy 1.6.1: each model call is followed by a usage_update with the prompt's running total,
 		// sent before the tool call it produced.
 		f.turnUsage(1000, 0, 20)
 		said := f.callTool(map[string]any{"path": "a.txt"})

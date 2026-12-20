@@ -670,7 +670,8 @@ func (a *agent) update(params json.RawMessage) {
 				Text string `json:"text"`
 			} `json:"content"`
 			// Meta carries, on a usage_update, the running total of the
-			// prompt's model calls (agy 1.5.14).
+			// prompt's model calls (agy 1.6.1; 1.5.14 sends the update
+			// without it).
 			Meta struct {
 				Antigravity struct {
 					TurnUsage *agyUsage `json:"turnUsage"`

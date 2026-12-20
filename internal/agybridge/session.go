@@ -598,8 +598,9 @@ func (s *session) onUsage(total agyUsage) {
 // the finished prompt, less what was already reported. Each response then
 // carries its own model calls, so a held turn's responses add up to agy's
 // total with the cache reads apart, and a response after one model call
-// reports that call's context. ok is false when agy sent no usage_update in
-// the turn (an agy older than 1.5.14), or a response of the turn was already
+// reports that call's context. ok is false when agy sent no usage_update
+// carrying a total in the turn (agy 1.5.14 sends none; 1.6.1 does), or a
+// response of the turn was already
 // estimated, since agy's total would count that response's calls again: the
 // caller estimates instead. A final total smaller than the running one in a
 // field keeps the running one.
