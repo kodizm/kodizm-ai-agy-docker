@@ -709,7 +709,7 @@ func (a *agent) update(params json.RawMessage) {
 	}
 
 	switch {
-	case p.Update.SessionUpdate == "agent_message_chunk":
+	case p.Update.SessionUpdate == "agent_message_chunk" && len(p.Update.Content) > 0:
 		var chunk struct {
 			Text string `json:"text"`
 		}
