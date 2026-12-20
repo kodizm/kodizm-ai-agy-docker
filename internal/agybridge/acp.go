@@ -221,6 +221,9 @@ type agent struct {
 	// onToolCall runs for every tool call agy starts itself (its own web
 	// search among them) or hands to the client.
 	onToolCall func()
+	// onUsage receives the running usage total of the prompt agy reports in a
+	// usage_update after each model call.
+	onUsage func(agyUsage)
 
 	// prompts is what agy takes in a prompt, read by initialize.
 	prompts promptCapabilities
@@ -340,8 +343,8 @@ func (t *tailBuffer) masked() string {
 // startAgent spawns agy with home as its HOME; cancelling ctx kills it.
 // onChunk receives every agent_message_chunk text, onPermission every
 // permission request, which it answers with an option id or cancels, and
-// onToolCall every tool_call update, all on the reader goroutine; none may
-// block. stderr receives agy's
+// onToolCall every tool_call update, onUsage every usage total, all on the
+// reader goroutine; none may block. stderr receives agy's
 // stderr until the process is reaped.
 // extraArgs go between `acp` and `--disable-telemetry`.
 func startAgent(
@@ -353,6 +356,7 @@ func startAgent(
 	onChunk func(string),
 	onPermission func(permissionRequest) string,
 	onToolCall func(),
+	onUsage func(agyUsage),
 ) (*agent, error) {
 	args := append(append([]string{"acp"}, extraArgs...), "--disable-telemetry")
 
@@ -367,6 +371,7 @@ func startAgent(
 		onChunk:      onChunk,
 		onPermission: onPermission,
 		onToolCall:   onToolCall,
+		onUsage:      onUsage,
 		waiting:      map[int64]chan rpcMessage{},
 		readDone:     make(chan struct{}),
 	}
@@ -664,6 +669,13 @@ func (a *agent) update(params json.RawMessage) {
 			Content       struct {
 				Text string `json:"text"`
 			} `json:"content"`
+			// Meta carries, on a usage_update, the running total of the
+			// prompt's model calls (agy 1.5.14).
+			Meta struct {
+				Antigravity struct {
+					TurnUsage *agyUsage `json:"turnUsage"`
+				} `json:"antigravity"`
+			} `json:"_meta"`
 		} `json:"update"`
 	}
 
@@ -683,6 +695,8 @@ func (a *agent) update(params json.RawMessage) {
 		a.onChunk(p.Update.Content.Text)
 	case p.Update.SessionUpdate == "tool_call":
 		a.onToolCall()
+	case p.Update.SessionUpdate == "usage_update" && p.Update.Meta.Antigravity.TurnUsage != nil:
+		a.onUsage(*p.Update.Meta.Antigravity.TurnUsage)
 	}
 }
 

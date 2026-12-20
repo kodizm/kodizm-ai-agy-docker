@@ -830,8 +830,7 @@ func (srv *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		rl.outcome = end.stopReason
 		rl.agyUsage = end.usage
 		rl.agyToolCalls = s.agyToolCalls.Load()
-		exact := !rl.continued && rl.agyToolCalls == 0
-		end.usage = reportedUsage(end, exact, body.n-imageBytes(req.Messages), int(s.reportedOut.Load()), int(rl.agyToolCalls))
+		end.usage = srv.responseUsage(s, end, rl, body.n-imageBytes(req.Messages))
 		rl.reported = end.usage
 
 		if end.stopReason == "tool_use" {
@@ -847,6 +846,24 @@ func (srv *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+// responseUsage is the usage one response reports: the model calls agy made
+// for it, from agy's usage_update totals, or the estimate of reportedUsage
+// when agy sent none.
+func (srv *Server) responseUsage(s *session, end turnEnd, rl *requestLog, bodyBytes int) agyUsage {
+	var final *agyUsage
+	if end.stopReason != "tool_use" {
+		final = &end.usage
+	}
+
+	if delta, ok := s.usageDelta(final); ok {
+		return delta
+	}
+
+	exact := !rl.continued && rl.agyToolCalls == 0
+
+	return reportedUsage(end, exact, bodyBytes, int(s.reportedOut.Load()), int(rl.agyToolCalls))
 }
 
 // openTurn resumes the agy turn the request's tool results belong to, or

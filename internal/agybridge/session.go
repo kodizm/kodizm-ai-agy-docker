@@ -110,7 +110,8 @@ func (u agyUsage) messages() usage {
 // input_tokens as a size, so low is the safe side.
 const agyOverheadTokens = 400
 
-// reportedUsage is the usage the client is told for one response.
+// reportedUsage is the usage the client is told for one response of a turn
+// in which agy sent no usage_update (usageDelta covers the others).
 //
 // agy reports usage once, when a session/prompt returns, and it adds up every
 // model call of that prompt: a prompt with one tool round trip reads about
@@ -254,6 +255,14 @@ type session struct {
 	// reportedOut is the output the turn's tool_use ends already reported, so
 	// the final response does not count it twice.
 	reportedOut atomic.Int64
+
+	// usageMu guards seenUsage, the running total agy's last usage_update
+	// reported for the prompt, sentUsage, the part of it responses already
+	// reported, and usageSeen, whether any update came at all.
+	usageMu   sync.Mutex
+	seenUsage agyUsage
+	sentUsage agyUsage
+	usageSeen bool
 
 	// cleanupFailed counts removals of agy's home that failed.
 	cleanupFailed atomic.Int64
@@ -573,6 +582,46 @@ func (s *session) onPermission(request permissionRequest) string {
 
 func (s *session) onToolCall() {
 	s.agyToolCalls.Add(1)
+}
+
+func (s *session) onUsage(total agyUsage) {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+
+	s.seenUsage, s.usageSeen = total, true
+}
+
+// usageDelta is what agy's model calls used since the previous response of
+// the turn: the running total agy reported last, or final, its own total of
+// the finished prompt, less what was already reported. Each response then
+// carries its own model calls, so a held turn's responses add up to agy's
+// total with the cache reads apart, and a response after one model call
+// reports that call's context. ok is false when agy sent no usage_update in
+// the turn (an agy older than 1.5.14): the caller estimates instead.
+func (s *session) usageDelta(final *agyUsage) (agyUsage, bool) {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+
+	if !s.usageSeen {
+		return agyUsage{}, false
+	}
+
+	current := s.seenUsage
+	if final != nil {
+		current = *final
+	}
+
+	delta := agyUsage{
+		InputTokens:       max(0, current.InputTokens-s.sentUsage.InputTokens),
+		OutputTokens:      max(0, current.OutputTokens-s.sentUsage.OutputTokens),
+		CachedReadTokens:  max(0, current.CachedReadTokens-s.sentUsage.CachedReadTokens),
+		CachedWriteTokens: max(0, current.CachedWriteTokens-s.sentUsage.CachedWriteTokens),
+		ThoughtTokens:     max(0, current.ThoughtTokens-s.sentUsage.ThoughtTokens),
+		TotalTokens:       max(0, current.TotalTokens-s.sentUsage.TotalTokens),
+	}
+	s.sentUsage = current
+
+	return delta, true
 }
 
 // drive relays the session's events to out until the turn ends, hands tool
@@ -978,7 +1027,7 @@ func (srv *Server) converse(s *session, spec sessionSpec) (turnEnd, error) {
 		extraArgs = cleanArgs()
 	}
 
-	a, err := startAgent(s.ctx, srv.cfg.AgyBin, extraArgs, home, &s.stderr, s.onChunk, s.onPermission, s.onToolCall)
+	a, err := startAgent(s.ctx, srv.cfg.AgyBin, extraArgs, home, &s.stderr, s.onChunk, s.onPermission, s.onToolCall, s.onUsage)
 	if err != nil {
 		return turnEnd{}, err
 	}
