@@ -38,7 +38,9 @@ func TestTextBesideToolResultsResumesTheHeldTurn(t *testing.T) {
 
 	text, _, stop, _ := b.turn(t, false, append(first, assistantCalls("Let me look.", calls), last))
 
-	if text != "Tool said: Launching skill: release-notes\n\nBase directory for this skill" || stop != "end_turn" {
+	// The fake's "Let me look." can land in either response, so only the end of the text is pinned.
+	if !strings.HasSuffix(text, "Tool said: Launching skill: release-notes\n\nBase directory for this skill") ||
+		stop != "end_turn" {
 		t.Fatalf("continuation answered %q, stop %q", text, stop)
 	}
 
@@ -188,6 +190,48 @@ func TestNoToolsReminderRunsWithoutClientTools(t *testing.T) {
 
 	if line := logs.String(); !strings.Contains(line, "tools=0 ") {
 		t.Fatalf("want tools=0 in the request line of the reminder request:\n%s", line)
+	}
+}
+
+// Auto-compaction can fire right after a tool step, so the reminder arrives beside the results of a held turn. That
+// turn keeps the tools it opened with, so the request must not ride into it: it replays without the client's tools.
+func TestNoToolsReminderBesideResultsReplaysWithoutClientTools(t *testing.T) {
+	logs := captureLog(t)
+	b := newBridge(t, nil)
+	first := userText("SCRIPT:tool")
+
+	_, calls, _, _ := b.turn(t, false, first)
+
+	last := toolResultMessage(map[string]string{calls[0].id: "file body"})
+	last["content"] = append(last["content"].([]map[string]any), map[string]any{
+		"type": "text",
+		"text": "Summarise. SCRIPT:tools\n\nREMINDER: Do NOT call any tools. Respond with plain text only. " +
+			"Tool calls will be rejected.",
+	})
+
+	resp := b.post(t, map[string]any{
+		"model":    "x",
+		"tools":    readFileTool,
+		"messages": append(first, assistantCalls("Let me look.", calls), last),
+	})
+	expectStatus(t, resp, http.StatusOK)
+
+	got := decodeJSON[messageResponse](t, resp)
+	for _, block := range got.Content {
+		if strings.Contains(block.Text, "read_file") {
+			t.Fatalf("the compaction still listed the tool: %+v", got.Content)
+		}
+	}
+
+	if got.StopReason != "end_turn" || b.spawned(t) != 2 {
+		t.Fatalf("stop %q, agy started %d times; want end_turn and a replay", got.StopReason, b.spawned(t))
+	}
+
+	b.waitIdle(t)
+
+	line := logLine(logs, `outcome="end_turn"`)
+	if !strings.Contains(line, " tools=0 ") || !strings.Contains(line, " continued=false ") {
+		t.Fatalf("want a replay without tools in the request line:\n%s", line)
 	}
 }
 

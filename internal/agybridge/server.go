@@ -856,7 +856,8 @@ func (srv *Server) openTurn(ctx context.Context, req *messagesRequest, rl *reque
 
 	// A request that says no tool may be called runs without the client's tools, so the model can only answer
 	// in text.
-	if forbidsTools(req.Messages) {
+	forbidden := forbidsTools(req.Messages)
+	if forbidden {
 		tools = nil
 	}
 
@@ -870,17 +871,19 @@ func (srv *Server) openTurn(ctx context.Context, req *messagesRequest, rl *reque
 	if len(results) > 0 {
 		// Media beside or inside the results is something the held turn can
 		// never take, a tool agy did not list when the turn opened (one Claude
-		// Code loaded through ToolSearch) is one it can never call, and an agy
-		// whose access-only token is about to run out cannot refresh it: end
-		// that turn and replay with the current tools, media included, in a
-		// session that takes a fresh token.
+		// Code loaded through ToolSearch) is one it can never call, an agy
+		// whose access-only token is about to run out cannot refresh it, and a
+		// held turn keeps the tools it opened with, so results that may not be
+		// followed by a call (the compaction's reminder beside them) cannot
+		// ride it: end that turn and replay with the current tools, media
+		// included, in a session that takes a fresh token.
 		rl.extra = extra
 		owners := srv.reg.owners(results)
 		rl.toolsGrew = !extra && slices.ContainsFunc(owners, func(s *session) bool { return s.lacksAnyOf(tools) })
 		rl.tokenNearExpiry = !extra && !rl.toolsGrew &&
 			slices.ContainsFunc(owners, func(s *session) bool { return s.lease.nearExpiry() })
 
-		if extra || rl.toolsGrew || rl.tokenNearExpiry {
+		if extra || forbidden || rl.toolsGrew || rl.tokenNearExpiry {
 			if err := endTurns(ctx, owners); err != nil {
 				return nil, err
 			}
