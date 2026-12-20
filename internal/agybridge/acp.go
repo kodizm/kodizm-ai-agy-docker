@@ -669,9 +669,10 @@ func (a *agent) update(params json.RawMessage) {
 	var p struct {
 		Update struct {
 			SessionUpdate string `json:"sessionUpdate"`
-			Content       struct {
-				Text string `json:"text"`
-			} `json:"content"`
+			// Content is a text block on a message chunk but an array of
+			// blocks on a tool_call_update (agy 1.6.1), so it is decoded only
+			// for a chunk.
+			Content json.RawMessage `json:"content"`
 			// RawOutput is, on a tool_call_update (agy 1.6.1), what agy
 			// handed the model for the call, read only for its spill notice.
 			RawOutput json.RawMessage `json:"rawOutput"`
@@ -708,8 +709,20 @@ func (a *agent) update(params json.RawMessage) {
 	}
 
 	switch {
-	case p.Update.SessionUpdate == "agent_message_chunk" && p.Update.Content.Text != "":
-		a.onChunk(p.Update.Content.Text)
+	case p.Update.SessionUpdate == "agent_message_chunk" && len(p.Update.Content) > 0:
+		var chunk struct {
+			Text string `json:"text"`
+		}
+
+		if err := json.Unmarshal(p.Update.Content, &chunk); err != nil {
+			log.Printf("agy message chunk: %v", err)
+
+			return
+		}
+
+		if chunk.Text != "" {
+			a.onChunk(chunk.Text)
+		}
 	case p.Update.SessionUpdate == "tool_call":
 		a.onToolCall()
 	case p.Update.SessionUpdate == "usage_update" &&
