@@ -830,8 +830,7 @@ func (srv *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		rl.outcome = end.stopReason
 		rl.agyUsage = end.usage
 		rl.agyToolCalls = s.agyToolCalls.Load()
-		exact := !rl.continued && rl.agyToolCalls == 0
-		end.usage = reportedUsage(end, exact, body.n-imageBytes(req.Messages), int(s.reportedOut.Load()), int(rl.agyToolCalls))
+		end.usage = srv.responseUsage(s, end, rl, body.n-imageBytes(req.Messages))
 		rl.reported = end.usage
 
 		if end.stopReason == "tool_use" {
@@ -847,6 +846,41 @@ func (srv *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+// responseUsage is the usage one response reports: the model calls agy made
+// for it, from agy's usage_update totals, or the estimate of reportedUsage
+// when agy sent none. A response no new model call produced (a tool call agy
+// emitted after the batch window, beside the ones already handed out) never
+// reports zero: a gateway books a reply without usage at its whole-body
+// estimate, so it reports one input token and its own output, as the
+// progress label does.
+func (srv *Server) responseUsage(s *session, end turnEnd, rl *requestLog, bodyBytes int) agyUsage {
+	var final *agyUsage
+	if end.stopReason != "tool_use" {
+		final = &end.usage
+	}
+
+	if delta, ok := s.usageDelta(final); ok {
+		if delta.InputTokens+delta.OutputTokens+delta.CachedReadTokens+delta.CachedWriteTokens > 0 {
+			return delta
+		}
+
+		out := 1
+		if end.stopReason == "tool_use" {
+			out = 0
+
+			for _, call := range end.calls {
+				out += max(1, (len(call.name)+len(call.input))/4)
+			}
+		}
+
+		return agyUsage{InputTokens: 1, OutputTokens: out}
+	}
+
+	exact := !rl.continued && rl.agyToolCalls == 0
+
+	return reportedUsage(end, exact, bodyBytes, int(s.reportedOut.Load()), int(rl.agyToolCalls))
 }
 
 // openTurn resumes the agy turn the request's tool results belong to, or

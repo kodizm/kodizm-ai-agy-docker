@@ -638,6 +638,124 @@ func TestReportedUsage(t *testing.T) {
 	}
 }
 
+// agy reports the running total of a prompt's model calls in usage_update; every response reports what was added
+// since the previous one, so a held turn's responses add up to agy's own total with the cache reads split out,
+// instead of a quarter of every request body counted as fresh input.
+func TestUsageUpdatesReportEachResponsesOwnModelCalls(t *testing.T) {
+	logs := captureLog(t)
+	b := newBridge(t, nil)
+	first := userText("SCRIPT:toolusage")
+
+	_, calls, stop, use := b.turn(t, false, first)
+
+	if stop != "tool_use" || use != (usage{InputTokens: 1000, OutputTokens: 20}) {
+		t.Fatalf("tool_use end: stop %q, usage %+v; want the first call's 1000 in, 20 out", stop, use)
+	}
+
+	_, _, stop, use = b.turn(t, false,
+		append(first, assistantCalls("", calls), toolResultMessage(map[string]string{calls[0].id: "body"})))
+
+	if stop != "end_turn" || use != (usage{InputTokens: 300, CacheReadInputTokens: 900, OutputTokens: 30}) {
+		t.Fatalf("end_turn: stop %q, usage %+v; want the second call's 300 in, 900 cached, 30 out", stop, use)
+	}
+
+	b.waitIdle(t)
+
+	if line := logLine(logs, `outcome="end_turn"`); !strings.Contains(line, " reported=in:300,out:30 ") {
+		t.Fatalf("want the second call's usage in the request line:\n%s", line)
+	}
+}
+
+func TestUsageDeltaFollowsTheRunningTotal(t *testing.T) {
+	var s session
+
+	s.onUsage(agyUsage{InputTokens: 1000, OutputTokens: 20, TotalTokens: 1020})
+
+	if got, ok := s.usageDelta(nil); !ok || got != (agyUsage{InputTokens: 1000, OutputTokens: 20, TotalTokens: 1020}) {
+		t.Fatalf("first delta = %+v, %t", got, ok)
+	}
+
+	// Nothing new since the last response reports zero rather than the total again.
+	if got, ok := s.usageDelta(nil); !ok || got != (agyUsage{}) {
+		t.Fatalf("repeat delta = %+v, %t", got, ok)
+	}
+
+	final := agyUsage{InputTokens: 1300, CachedReadTokens: 900, OutputTokens: 50, ThoughtTokens: 7, TotalTokens: 2250}
+	want := agyUsage{InputTokens: 300, CachedReadTokens: 900, OutputTokens: 30, ThoughtTokens: 7, TotalTokens: 1230}
+
+	if got, ok := s.usageDelta(&final); !ok || got != want {
+		t.Fatalf("final delta = %+v, %t; want %+v", got, ok, want)
+	}
+}
+
+// Once a response of the turn was estimated, agy's running total would count that response's calls a second
+// time, so the turn stays on the estimate.
+func TestUsageDeltaStaysOnTheEstimateOnceUsed(t *testing.T) {
+	var s session
+
+	if _, ok := s.usageDelta(nil); ok {
+		t.Fatal("a turn without a usage update must fall back to the estimate")
+	}
+
+	s.onUsage(agyUsage{InputTokens: 1000, OutputTokens: 20})
+
+	if got, ok := s.usageDelta(nil); ok {
+		t.Fatalf("delta = %+v after an estimated response; want the estimate", got)
+	}
+}
+
+// A final usage that lacks a field the running total holds (an empty prompt result) keeps the running total.
+func TestUsageDeltaKeepsTheRunningTotalOverAnEmptyFinal(t *testing.T) {
+	var s session
+
+	s.onUsage(agyUsage{InputTokens: 1000, CachedReadTokens: 400, OutputTokens: 20})
+
+	want := agyUsage{InputTokens: 1000, CachedReadTokens: 400, OutputTokens: 20}
+
+	if got, ok := s.usageDelta(&agyUsage{}); !ok || got != want {
+		t.Fatalf("delta = %+v, %t; want %+v", got, ok, want)
+	}
+}
+
+// A response no new model call produced (a tool call agy emitted after the batch window) never reports zero: a
+// gateway books a reply without usage at its whole-body estimate.
+func TestResponseUsageIsNeverZero(t *testing.T) {
+	srv := &Server{}
+	call := toolCall{name: "read_file", input: json.RawMessage(`{"path":"a.txt"}`)}
+
+	var s session
+
+	s.onUsage(agyUsage{InputTokens: 1000, OutputTokens: 20})
+	first := srv.responseUsage(&s, turnEnd{stopReason: "tool_use", calls: []toolCall{call}}, &requestLog{}, 400_000)
+
+	if first != (agyUsage{InputTokens: 1000, OutputTokens: 20}) {
+		t.Fatalf("first response = %+v", first)
+	}
+
+	straggler := srv.responseUsage(
+		&s,
+		turnEnd{stopReason: "tool_use", calls: []toolCall{call, call}},
+		&requestLog{},
+		400_000,
+	)
+	perCall := (len(call.name) + len(call.input)) / 4
+
+	if straggler != (agyUsage{InputTokens: 1, OutputTokens: 2 * perCall}) {
+		t.Fatalf("straggler response = %+v, want one input token and its calls", straggler)
+	}
+
+	end := srv.responseUsage(
+		&s,
+		turnEnd{stopReason: "end_turn", usage: agyUsage{InputTokens: 1000, OutputTokens: 20}},
+		&requestLog{},
+		400_000,
+	)
+
+	if end != (agyUsage{InputTokens: 1, OutputTokens: 1}) {
+		t.Fatalf("end response = %+v, want the one-token floor", end)
+	}
+}
+
 func TestMessageStartUsageIsZero(t *testing.T) {
 	b := newBridge(t, nil)
 

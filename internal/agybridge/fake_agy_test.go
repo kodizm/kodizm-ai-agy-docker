@@ -569,6 +569,24 @@ func (f *fakeAgy) chunkJSON(v any) {
 	f.chunk(string(raw))
 }
 
+// turnUsage sends agy's usage_update: the running total of the prompt's model calls so far.
+func (f *fakeAgy) turnUsage(in, cachedRead, out int) {
+	f.bridge.notify("session/update", map[string]any{
+		"sessionId": "fake-session",
+		"update": map[string]any{
+			"sessionUpdate": "usage_update",
+			"used":          in + cachedRead,
+			"size":          1048576,
+			"_meta": map[string]any{"antigravity": map[string]any{"turnUsage": map[string]int{
+				"inputTokens":      in,
+				"cachedReadTokens": cachedRead,
+				"outputTokens":     out,
+				"totalTokens":      in + cachedRead + out,
+			}}},
+		},
+	})
+}
+
 func (f *fakeAgy) end(id json.RawMessage, stopReason string, in, out int) {
 	f.bridge.respond(id, map[string]any{
 		"stopReason": stopReason,
@@ -777,6 +795,22 @@ func (f *fakeAgy) prompt(id json.RawMessage, prompt string) {
 	case "maxtokens":
 		f.chunk("cut")
 		f.end(id, "max_tokens", 3, 4)
+	case "toolusage":
+		// Measured on agy 1.5.14: each model call is followed by a usage_update with the prompt's running total,
+		// sent before the tool call it produced.
+		f.turnUsage(1000, 0, 20)
+		said := f.callTool(map[string]any{"path": "a.txt"})
+		f.turnUsage(1300, 900, 50)
+		f.chunk("Tool said: " + said)
+		f.bridge.respond(id, map[string]any{
+			"stopReason": "end_turn",
+			"usage": map[string]int{
+				"inputTokens":      1300,
+				"cachedReadTokens": 900,
+				"outputTokens":     50,
+				"totalTokens":      2250,
+			},
+		})
 	case "tool":
 		f.chunk("Let me look.")
 		said := f.callTool(map[string]any{"path": "a.txt"})
