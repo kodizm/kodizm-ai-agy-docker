@@ -400,6 +400,42 @@ func TestMCPStubForwardsTheClientsReadMore(t *testing.T) {
 	}
 }
 
+// tools/call handlers run concurrently, so parts of several cut results are
+// held and read at once; run under -race.
+func TestHeldOutputsServeConcurrentReads(t *testing.T) {
+	var held heldOutputs
+
+	var wg sync.WaitGroup
+
+	for i := range 8 {
+		wg.Go(func() {
+			text := strings.Repeat(fmt.Sprintf("line %d of a long tool output\n", i), 2000)
+
+			got := held.first(text)
+
+			for strings.Contains(got, "[Output cut:") {
+				handle := got[strings.LastIndex(got, `{"handle": "`)+len(`{"handle": "`):]
+				handle = handle[:strings.IndexByte(handle, '"')]
+
+				part, ok := held.more(handle)
+				if !ok {
+					t.Errorf("handle %s gone mid-read", handle)
+
+					return
+				}
+
+				got = part
+			}
+		})
+	}
+
+	wg.Wait()
+
+	if held.bytes != 0 || len(held.byID) != 0 {
+		t.Fatalf("still holding %d bytes under %d handles after every read", held.bytes, len(held.byID))
+	}
+}
+
 func TestHeldOutputsDropTheOldestPastTheCap(t *testing.T) {
 	var held heldOutputs
 
