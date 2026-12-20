@@ -258,11 +258,13 @@ type session struct {
 
 	// usageMu guards seenUsage, the running total agy's last usage_update
 	// reported for the prompt, sentUsage, the part of it responses already
-	// reported, and usageSeen, whether any update came at all.
+	// reported, usageSeen, whether any update came at all, and estimated,
+	// whether a response of the turn already reported an estimate.
 	usageMu   sync.Mutex
 	seenUsage agyUsage
 	sentUsage agyUsage
 	usageSeen bool
+	estimated bool
 
 	// cleanupFailed counts removals of agy's home that failed.
 	cleanupFailed atomic.Int64
@@ -597,18 +599,30 @@ func (s *session) onUsage(total agyUsage) {
 // carries its own model calls, so a held turn's responses add up to agy's
 // total with the cache reads apart, and a response after one model call
 // reports that call's context. ok is false when agy sent no usage_update in
-// the turn (an agy older than 1.5.14): the caller estimates instead.
+// the turn (an agy older than 1.5.14), or a response of the turn was already
+// estimated, since agy's total would count that response's calls again: the
+// caller estimates instead. A final total smaller than the running one in a
+// field keeps the running one.
 func (s *session) usageDelta(final *agyUsage) (agyUsage, bool) {
 	s.usageMu.Lock()
 	defer s.usageMu.Unlock()
 
-	if !s.usageSeen {
+	if !s.usageSeen || s.estimated {
+		s.estimated = true
+
 		return agyUsage{}, false
 	}
 
 	current := s.seenUsage
 	if final != nil {
-		current = *final
+		current = agyUsage{
+			InputTokens:       max(current.InputTokens, final.InputTokens),
+			OutputTokens:      max(current.OutputTokens, final.OutputTokens),
+			CachedReadTokens:  max(current.CachedReadTokens, final.CachedReadTokens),
+			CachedWriteTokens: max(current.CachedWriteTokens, final.CachedWriteTokens),
+			ThoughtTokens:     max(current.ThoughtTokens, final.ThoughtTokens),
+			TotalTokens:       max(current.TotalTokens, final.TotalTokens),
+		}
 	}
 
 	delta := agyUsage{
