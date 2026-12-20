@@ -587,6 +587,18 @@ func (f *fakeAgy) turnUsage(in, cachedRead, out int) {
 	})
 }
 
+// usedUpdate sends agy 1.5.14's usage_update: one model call's tokens, no running total.
+func (f *fakeAgy) usedUpdate(used int) {
+	f.bridge.notify("session/update", map[string]any{
+		"sessionId": "fake-session",
+		"update": map[string]any{
+			"sessionUpdate": "usage_update",
+			"used":          used,
+			"size":          1048576,
+		},
+	})
+}
+
 func (f *fakeAgy) end(id json.RawMessage, stopReason string, in, out int) {
 	f.bridge.respond(id, map[string]any{
 		"stopReason": stopReason,
@@ -795,6 +807,22 @@ func (f *fakeAgy) prompt(id json.RawMessage, prompt string) {
 	case "maxtokens":
 		f.chunk("cut")
 		f.end(id, "max_tokens", 3, 4)
+	case "usedusage":
+		// Measured on agy 1.5.14: each model call is followed by a usage_update whose `used` is that call's
+		// context plus output, with no running total; the prompt result carries the total.
+		f.usedUpdate(1000)
+		said := f.callTool(map[string]any{"path": "a.txt"})
+		f.usedUpdate(1200)
+		f.chunk("Tool said: " + said)
+		f.bridge.respond(id, map[string]any{
+			"stopReason": "end_turn",
+			"usage": map[string]int{
+				"inputTokens":      1230,
+				"cachedReadTokens": 900,
+				"outputTokens":     70,
+				"totalTokens":      2200,
+			},
+		})
 	case "toolusage":
 		// Measured on agy 1.6.1: each model call is followed by a usage_update with the prompt's running total,
 		// sent before the tool call it produced.

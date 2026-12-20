@@ -111,7 +111,7 @@ func (u agyUsage) messages() usage {
 const agyOverheadTokens = 400
 
 // reportedUsage is the usage the client is told for one response of a turn
-// in which agy sent no usage_update (usageDelta covers the others).
+// in which no usage_update counted (usageDelta covers the others).
 //
 // agy reports usage once, when a session/prompt returns, and it adds up every
 // model call of that prompt: a prompt with one tool round trip reads about
@@ -256,14 +256,16 @@ type session struct {
 	// the final response does not count it twice.
 	reportedOut atomic.Int64
 
-	// usageMu guards seenUsage, the running total agy's last usage_update
-	// reported for the prompt, sentUsage, the part of it responses already
-	// reported, usageSeen, whether any update came at all, and estimated,
-	// whether a response of the turn already reported an estimate.
+	// usageMu guards seenUsage, the running total agy's usage_updates add up
+	// to for the prompt, sentUsage, the part of it responses already
+	// reported, usageSeen, whether any update counted, fromUsed, whether the
+	// total is the sum of per-call `used` counts, kept as input, and
+	// estimated, whether a response of the turn already reported an estimate.
 	usageMu   sync.Mutex
 	seenUsage agyUsage
 	sentUsage agyUsage
 	usageSeen bool
+	fromUsed  bool
 	estimated bool
 
 	// cleanupFailed counts removals of agy's home that failed.
@@ -586,11 +588,22 @@ func (s *session) onToolCall() {
 	s.agyToolCalls.Add(1)
 }
 
-func (s *session) onUsage(total agyUsage) {
+// onUsage keeps agy's running total when the update carries one, else adds
+// the call's used count to a total of input. agy sends one kind or the other
+// for every update of a version, so the two never mix in one turn.
+func (s *session) onUsage(update usageUpdate) {
 	s.usageMu.Lock()
 	defer s.usageMu.Unlock()
 
-	s.seenUsage, s.usageSeen = total, true
+	if update.total != nil {
+		s.seenUsage, s.usageSeen, s.fromUsed = *update.total, true, false
+
+		return
+	}
+
+	s.seenUsage.InputTokens += update.used
+	s.seenUsage.TotalTokens += update.used
+	s.usageSeen, s.fromUsed = true, true
 }
 
 // usageDelta is what agy's model calls used since the previous response of
@@ -599,11 +612,10 @@ func (s *session) onUsage(total agyUsage) {
 // carries its own model calls, so a held turn's responses add up to agy's
 // total with the cache reads apart, and a response after one model call
 // reports that call's context. ok is false when agy sent no usage_update
-// carrying a total in the turn (agy 1.5.14 sends none; 1.6.1 does), or a
-// response of the turn was already
-// estimated, since agy's total would count that response's calls again: the
-// caller estimates instead. A final total smaller than the running one in a
-// field keeps the running one.
+// that counts in the turn, or a response of the turn was already estimated,
+// since agy's total would count that response's calls again: the caller
+// estimates instead. A final total smaller than the running one in a field
+// keeps the running one.
 func (s *session) usageDelta(final *agyUsage) (agyUsage, bool) {
 	s.usageMu.Lock()
 	defer s.usageMu.Unlock()
@@ -616,6 +628,18 @@ func (s *session) usageDelta(final *agyUsage) (agyUsage, bool) {
 
 	current := s.seenUsage
 	if final != nil {
+		// A sum of used counts holds every call's context, cache reads
+		// included, as input, and each call's output too: agy's own total is
+		// put in that shape first, or its cache reads would count twice.
+		if s.fromUsed {
+			final = &agyUsage{
+				InputTokens:   final.InputTokens + final.CachedReadTokens + final.CachedWriteTokens,
+				OutputTokens:  final.OutputTokens,
+				ThoughtTokens: final.ThoughtTokens,
+				TotalTokens:   final.TotalTokens,
+			}
+		}
+
 		current = agyUsage{
 			InputTokens:       max(current.InputTokens, final.InputTokens),
 			OutputTokens:      max(current.OutputTokens, final.OutputTokens),

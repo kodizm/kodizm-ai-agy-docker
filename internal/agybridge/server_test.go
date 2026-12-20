@@ -666,10 +666,38 @@ func TestUsageUpdatesReportEachResponsesOwnModelCalls(t *testing.T) {
 	}
 }
 
+// agy 1.5.14 reports each model call's tokens in usage_update's `used` without a running total. The responses
+// report those calls as input, and the end response squares the sum with agy's own total: its cache reads are
+// already inside the calls' `used`, so they are not counted a second time.
+func TestUsedUpdatesReportEachResponsesOwnModelCalls(t *testing.T) {
+	logs := captureLog(t)
+	b := newBridge(t, nil)
+	first := userText("SCRIPT:usedusage")
+
+	_, calls, stop, use := b.turn(t, false, first)
+
+	if stop != "tool_use" || use != (usage{InputTokens: 1000}) {
+		t.Fatalf("tool_use end: stop %q, usage %+v; want the first call's 1000", stop, use)
+	}
+
+	_, _, stop, use = b.turn(t, false,
+		append(first, assistantCalls("", calls), toolResultMessage(map[string]string{calls[0].id: "body"})))
+
+	if stop != "end_turn" || use != (usage{InputTokens: 1200, OutputTokens: 70}) {
+		t.Fatalf("end_turn: stop %q, usage %+v; want the second call's 1200 and agy's output", stop, use)
+	}
+
+	b.waitIdle(t)
+
+	if line := logLine(logs, `outcome="end_turn"`); !strings.Contains(line, " reported=in:1200,out:70 ") {
+		t.Fatalf("want the second call's usage in the request line:\n%s", line)
+	}
+}
+
 func TestUsageDeltaFollowsTheRunningTotal(t *testing.T) {
 	var s session
 
-	s.onUsage(agyUsage{InputTokens: 1000, OutputTokens: 20, TotalTokens: 1020})
+	s.onUsage(usageUpdate{total: &agyUsage{InputTokens: 1000, OutputTokens: 20, TotalTokens: 1020}})
 
 	if got, ok := s.usageDelta(nil); !ok || got != (agyUsage{InputTokens: 1000, OutputTokens: 20, TotalTokens: 1020}) {
 		t.Fatalf("first delta = %+v, %t", got, ok)
@@ -697,7 +725,7 @@ func TestUsageDeltaStaysOnTheEstimateOnceUsed(t *testing.T) {
 		t.Fatal("a turn without a usage update must fall back to the estimate")
 	}
 
-	s.onUsage(agyUsage{InputTokens: 1000, OutputTokens: 20})
+	s.onUsage(usageUpdate{total: &agyUsage{InputTokens: 1000, OutputTokens: 20}})
 
 	if got, ok := s.usageDelta(nil); ok {
 		t.Fatalf("delta = %+v after an estimated response; want the estimate", got)
@@ -708,7 +736,7 @@ func TestUsageDeltaStaysOnTheEstimateOnceUsed(t *testing.T) {
 func TestUsageDeltaKeepsTheRunningTotalOverAnEmptyFinal(t *testing.T) {
 	var s session
 
-	s.onUsage(agyUsage{InputTokens: 1000, CachedReadTokens: 400, OutputTokens: 20})
+	s.onUsage(usageUpdate{total: &agyUsage{InputTokens: 1000, CachedReadTokens: 400, OutputTokens: 20}})
 
 	want := agyUsage{InputTokens: 1000, CachedReadTokens: 400, OutputTokens: 20}
 
@@ -725,7 +753,7 @@ func TestResponseUsageIsNeverZero(t *testing.T) {
 
 	var s session
 
-	s.onUsage(agyUsage{InputTokens: 1000, OutputTokens: 20})
+	s.onUsage(usageUpdate{total: &agyUsage{InputTokens: 1000, OutputTokens: 20}})
 	first := srv.responseUsage(&s, turnEnd{stopReason: "tool_use", calls: []toolCall{call}}, &requestLog{}, 400_000)
 
 	if first != (agyUsage{InputTokens: 1000, OutputTokens: 20}) {
