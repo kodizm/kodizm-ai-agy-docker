@@ -133,7 +133,7 @@ func TestToolSetGrowthReplaysInAFreshSession(t *testing.T) {
 	expectStatus(t, resp, http.StatusOK)
 
 	got := decodeJSON[messageResponse](t, resp)
-	if got.Content[0].Text != "read_file,web_fetch" || got.StopReason != "end_turn" {
+	if got.Content[0].Text != "read_file,web_fetch,read_more" || got.StopReason != "end_turn" {
 		t.Fatalf("grown request answered %+v", got)
 	}
 
@@ -147,7 +147,8 @@ func TestToolSetGrowthReplaysInAFreshSession(t *testing.T) {
 
 	b.waitIdle(t)
 
-	if line := logs.String(); !strings.Contains(line, "tools=2 ") || !strings.Contains(line, "continued=false ") ||
+	// The two client tools and the bridge's read_more.
+	if line := logs.String(); !strings.Contains(line, "tools=3 ") || !strings.Contains(line, "continued=false ") ||
 		!strings.Contains(line, "tools_grew=true ") {
 		t.Fatalf("want the growth replay in the request line:\n%s", line)
 	}
@@ -165,8 +166,8 @@ func TestNoToolsReminderRunsWithoutClientTools(t *testing.T) {
 	resp := b.post(t, map[string]any{"model": "x", "tools": readFileTool, "messages": userText("SCRIPT:tools")})
 	expectStatus(t, resp, http.StatusOK)
 
-	if got := decodeJSON[messageResponse](t, resp); got.Content[0].Text != "read_file" {
-		t.Fatalf("control request listed %+v, want read_file", got.Content)
+	if got := decodeJSON[messageResponse](t, resp); got.Content[0].Text != "read_file,read_more" {
+		t.Fatalf("control request listed %+v, want read_file,read_more", got.Content)
 	}
 
 	// Claude Code appends a system message after the last user message on every step.
@@ -347,7 +348,7 @@ func TestResumeOnANearlyExpiredTokenReplays(t *testing.T) {
 
 			want := "Tool said: SCRIPT:tools"
 			if tt.replayed {
-				want = "read_file"
+				want = "read_file,read_more"
 			}
 
 			if text != want || stop != "end_turn" {

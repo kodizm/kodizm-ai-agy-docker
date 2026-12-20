@@ -77,6 +77,10 @@ type failure struct {
 const maxRetryAfter = 7 * 24 * time.Hour
 
 var (
+	// agySpillNotice ends every notice agy adds when it cuts a tool result and
+	// writes the rest to a file (1.5.14 and 1.6.1 share it).
+	agySpillNotice = []byte("You can find the full output in a file at")
+
 	// bannerPrefixes start the text agy streams in place of an answer. A notice
 	// missing here reaches the client as an ordinary reply, so the gateway sees
 	// a 200 and cannot fail over from it.
@@ -668,6 +672,9 @@ func (a *agent) update(params json.RawMessage) {
 			Content       struct {
 				Text string `json:"text"`
 			} `json:"content"`
+			// RawOutput is, on a tool_call_update (agy 1.6.1), what agy
+			// handed the model for the call, read only for its spill notice.
+			RawOutput json.RawMessage `json:"rawOutput"`
 			// Used is, on a usage_update, the tokens of the model call just
 			// made: its context plus its output.
 			Used int `json:"used"`
@@ -691,6 +698,13 @@ func (a *agent) update(params json.RawMessage) {
 	switch p.Update.SessionUpdate {
 	case "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update":
 		a.touch()
+	}
+
+	// The MCP stub keeps every part under agy's cut, so a spill means agy
+	// lowered its limit or measures a part differently, and the model is
+	// again missing most of a result. Only the fact is logged, never the text.
+	if p.Update.SessionUpdate == "tool_call_update" && bytes.Contains(p.Update.RawOutput, agySpillNotice) {
+		log.Printf("warn: agy spilled a tool result to a file the model cannot read")
 	}
 
 	switch {

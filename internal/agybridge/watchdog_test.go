@@ -1,6 +1,7 @@
 package agybridge
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -155,6 +156,26 @@ func TestResumeRestartsTheSilenceClock(t *testing.T) {
 
 	if quiet := s.quiet(a); quiet > testSilence/2 {
 		t.Fatalf("quiet for %s right after the resume, want the clock restarted", quiet)
+	}
+}
+
+func TestAgentWarnsWhenAgySpillsAToolResult(t *testing.T) {
+	logs := captureLog(t)
+	a := &agent{}
+
+	a.update(json.RawMessage(`{"update":{"sessionUpdate":"tool_call_update","rawOutput":` +
+		`{"content":"part"}}}`))
+
+	if strings.Contains(logs.String(), "spilled") {
+		t.Fatalf("warned on a whole result:\n%s", logs)
+	}
+
+	a.update(json.RawMessage(`{"update":{"sessionUpdate":"tool_call_update","rawOutput":` +
+		`{"content":"part\nThe output was truncated (20000 bytes, 400 lines). You can find the full output ` +
+		`in a file at /home/x/steps/5/output.txt."}}}`))
+
+	if strings.Count(logs.String(), "warn: agy spilled a tool result") != 1 || strings.Contains(logs.String(), "/home/x") {
+		t.Fatalf("want one warning without the path:\n%s", logs)
 	}
 }
 

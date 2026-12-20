@@ -319,12 +319,54 @@ func TestClientTools(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	want := `[{"name":"read_file","description":"Reads","inputSchema":{"type":"object","required":["path"]}},` +
-		`{"name":"ls","description":"","inputSchema":{"type":"object"}}]`
+	want := `[{"name":"read_file","description":"Reads","inputSchema":{"type":"object","required":["path"]},` +
+		alwaysLoadJSON + `},` +
+		`{"name":"ls","description":"","inputSchema":{"type":"object"},` + alwaysLoadJSON + `},` +
+		readMoreJSON + `]`
 
 	if string(got) != want {
 		t.Fatalf("clientTools =\n%s\nwant\n%s", got, want)
 	}
+}
+
+// alwaysLoadJSON is the _meta agy 1.6 needs to expose a tool directly.
+const alwaysLoadJSON = `"_meta":{"antigravity/alwaysLoad":true}`
+
+// readMoreJSON is the bridge's read_more as the tools file lists it.
+const readMoreJSON = `{"name":"read_more","description":"` + readMoreDescription + `",` +
+	`"inputSchema":{"type":"object","properties":{"handle":{"type":"string",` +
+	`"description":"The handle the cut output names, such as o1."}},"required":["handle"]},` + alwaysLoadJSON + `}`
+
+func TestClientToolsAddsReadMoreOnlyBesideClientTools(t *testing.T) {
+	t.Run("no client tools", func(t *testing.T) {
+		var defs []toolDef
+		if err := json.Unmarshal([]byte(`[{"type":"web_search_20250305","name":"web_search"}]`), &defs); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := clientTools(defs); len(got) != 0 {
+			t.Fatalf("clientTools = %+v, want none", got)
+		}
+	})
+
+	t.Run("client brings read_more", func(t *testing.T) {
+		var defs []toolDef
+		if err := json.Unmarshal([]byte(`[{"name":"read_more","description":"Client's own"}]`), &defs); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := json.Marshal(clientTools(defs))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		want := `[{"name":"read_more","description":"Client's own","inputSchema":{"type":"object"},` +
+			alwaysLoadJSON + `}]`
+
+		if string(got) != want {
+			t.Fatalf("clientTools =\n%s\nwant\n%s", got, want)
+		}
+	})
 }
 
 func TestClientToolsRewritesNonStringEnums(t *testing.T) {
@@ -342,7 +384,8 @@ func TestClientToolsRewritesNonStringEnums(t *testing.T) {
 	}
 
 	want := `[{"name":"pick","description":"","inputSchema":` +
-		`{"properties":{"n":{"description":"One of: 1, 2","type":"integer"}},"type":"object"}}]`
+		`{"properties":{"n":{"description":"One of: 1, 2","type":"integer"}},"type":"object"},` +
+		alwaysLoadJSON + `},` + readMoreJSON + `]`
 
 	if string(got) != want {
 		t.Fatalf("clientTools =\n%s\nwant\n%s", got, want)
@@ -366,7 +409,8 @@ func TestClientToolsGivesArraysAnItems(t *testing.T) {
 	}
 
 	want := `[{"name":"read_diff","description":"","inputSchema":` +
-		`{"properties":{"paths":{"items":{},"type":"array"}},"type":"object"}}]`
+		`{"properties":{"paths":{"items":{},"type":"array"}},"type":"object"},` +
+		alwaysLoadJSON + `},` + readMoreJSON + `]`
 
 	if string(got) != want {
 		t.Fatalf("clientTools =\n%s\nwant\n%s", got, want)

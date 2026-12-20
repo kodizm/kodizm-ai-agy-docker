@@ -527,12 +527,12 @@ func TestModelSelection(t *testing.T) {
 			fields:    map[string]any{"output_config": map[string]any{"effort": "low"}},
 			want:      "gpt-oss-120b-medium",
 		},
-		{name: "unknown falls back", requested: "claude-opus-4-1", want: "gemini-3.8-flash-medium"},
+		{name: "unknown falls back", requested: "claude-opus-4-1", want: "gemini-4-hydrogen-medium"},
 		{
 			name:      "a composite id is no model",
 			requested: "gemini-4-argon-low",
 			fields:    map[string]any{"output_config": map[string]any{"effort": "high"}},
-			want:      "gemini-3.8-flash-high",
+			want:      "gemini-4-hydrogen-high",
 		},
 		{
 			name:      "configured list and default",
@@ -991,6 +991,8 @@ func TestAgyID(t *testing.T) {
 		{model: "not-in-catalogue", level: "high", want: "not-in-catalogue-high", wantLevel: "high"},
 		{model: "gemini-4-neon", level: "xhigh", want: "gemini-4-neon-xhigh", wantLevel: "xhigh"},
 		{model: "gemini-4-hydrogen", level: "xhigh", want: "gemini-4-hydrogen-xhigh", wantLevel: "xhigh"},
+		{model: "gemini-helium", level: "xhigh", want: "gemini-helium-xhigh", wantLevel: "xhigh"},
+		{model: "gemini-4-carbon", level: "xhigh", want: "gemini-4-carbon-high", wantLevel: "high"},
 		{model: "gemini-4-neon", level: "low", want: "gemini-4-neon-low", wantLevel: "low"},
 		// A model without the fourth level takes its nearest lighter one, not its lightest.
 		{model: "gemini-4-argon", level: "xhigh", want: "gemini-4-argon-high", wantLevel: "high"},
@@ -1161,7 +1163,7 @@ func TestCleanAgentFileExistsWhenAgySessionOpens(t *testing.T) {
 			want: []string{
 				"tools: [search_web]\n",
 				`mcpServers: [{"name":"client","tools":{"odd \"name\": x":{"eager":true},` +
-					`"read_file":{"eager":true},"write_file":{"eager":true}}}]` + "\n",
+					`"read_file":{"eager":true},"read_more":{"eager":true},"write_file":{"eager":true}}}]` + "\n",
 			},
 		},
 		{
@@ -1811,8 +1813,10 @@ func TestCountTokensModelsAndProbes(t *testing.T) {
 		{Type: "model", ID: "claude-sonnet-5-5", DisplayName: "Claude Sonnet 5.5"},
 		{Type: "model", ID: "gemini-3.8-flash", DisplayName: "Gemini 3.8 Flash"},
 		{Type: "model", ID: "gemini-4-argon", DisplayName: "Gemini 4 Argon"},
+		{Type: "model", ID: "gemini-4-carbon", DisplayName: "Gemini 4 Carbon"},
 		{Type: "model", ID: "gemini-4-hydrogen", DisplayName: "Gemini 4 Hydrogen"},
 		{Type: "model", ID: "gemini-4-neon", DisplayName: "Gemini 4 Neon"},
+		{Type: "model", ID: "gemini-helium", DisplayName: "Gemini Helium"},
 		{Type: "model", ID: "gpt-oss-120b", DisplayName: "GPT-OSS 120B"},
 	}
 
