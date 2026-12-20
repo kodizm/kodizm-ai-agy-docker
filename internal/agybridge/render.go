@@ -197,6 +197,7 @@ type mcpTool struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"inputSchema"`
+	Meta        map[string]any  `json:"_meta,omitempty"`
 }
 
 // toolResult is a tool call's answer as the bridge hands it to the MCP stub.
@@ -466,10 +467,31 @@ func cutRunes(s string, n int) string {
 	return string(runes[:n])
 }
 
+// The bridge's own tool for the parts of a tool result the MCP stub cut: agy cuts any MCP tool result above about
+// 10 KB and spills the rest to a file the model has no tool to read. The stub knows the tool is its own by this
+// exact description, which a client tool named read_more never carries because clientTools then adds none.
+const (
+	readMoreName        = "read_more"
+	readMoreDescription = "Returns the next part of a tool output that was cut. Call it with the handle the cut " +
+		"output names, and again with the same handle until a part ends without a cut notice."
+	readMoreSchema = `{"type":"object","properties":{"handle":{"type":"string",` +
+		`"description":"The handle the cut output names, such as o1."}},"required":["handle"]}`
+)
+
+// alwaysLoadMeta is the tools/list _meta key that makes agy 1.6 expose a tool directly as mcp_client_<name>;
+// without it agy hides the tool behind a call_mcp_tool indirection the model misuses.
+const alwaysLoadMeta = "antigravity/alwaysLoad"
+
 // clientTools keeps the tools the client runs itself; server tools such as
-// web_search carry their own type and are not handed to agy.
+// web_search carry their own type and are not handed to agy. Every tool is
+// always loaded, and a non-empty list gains the bridge's read_more unless the
+// client brings a tool of that name.
 func clientTools(defs []toolDef) []mcpTool {
 	var tools []mcpTool
+
+	meta := map[string]any{
+		alwaysLoadMeta: true,
+	}
 
 	for _, d := range defs {
 		if d.Name == "" || (d.Type != "" && d.Type != "custom") {
@@ -485,10 +507,20 @@ func clientTools(defs []toolDef) []mcpTool {
 			Name:        d.Name,
 			Description: d.Description,
 			InputSchema: geminiSchema(schema),
+			Meta:        meta,
 		})
 	}
 
-	return tools
+	if len(tools) == 0 || slices.ContainsFunc(tools, func(tool mcpTool) bool { return tool.Name == readMoreName }) {
+		return tools
+	}
+
+	return append(tools, mcpTool{
+		Name:        readMoreName,
+		Description: readMoreDescription,
+		InputSchema: json.RawMessage(readMoreSchema),
+		Meta:        meta,
+	})
 }
 
 // geminiSchema rewrites a tool schema for Gemini, which agy passes it to as a

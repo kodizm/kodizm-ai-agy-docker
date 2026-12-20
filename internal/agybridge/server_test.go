@@ -490,7 +490,7 @@ func TestModelSelection(t *testing.T) {
 		fields    map[string]any
 		want      string
 	}{
-		{name: "listed at the default level", requested: "gemini-4-argon", want: "gemini-4-argon-medium"},
+		{name: "listed at the default level", requested: "gemini-4-carbon", want: "gemini-4-carbon-medium"},
 		{
 			name:      "effort picks the level",
 			requested: "claude-opus-5-5",
@@ -511,9 +511,9 @@ func TestModelSelection(t *testing.T) {
 		},
 		{
 			name:      "extra high on a model without it stays at high",
-			requested: "gemini-4-argon",
+			requested: "gemini-4-carbon",
 			fields:    map[string]any{"output_config": map[string]any{"effort": "xhigh"}},
-			want:      "gemini-4-argon-high",
+			want:      "gemini-4-carbon-high",
 		},
 		{
 			name:      "a thinking budget picks the level",
@@ -521,18 +521,17 @@ func TestModelSelection(t *testing.T) {
 			fields:    map[string]any{"thinking": map[string]any{"type": "enabled", "budget_tokens": 1024}},
 			want:      "claude-sonnet-5-5-low",
 		},
+		{name: "unknown falls back", requested: "claude-opus-4-1", want: "gemini-4-hydrogen-medium"},
 		{
-			name:      "gpt-oss runs at its only level",
-			requested: "gpt-oss-120b",
-			fields:    map[string]any{"output_config": map[string]any{"effort": "low"}},
-			want:      "gpt-oss-120b-medium",
+			name:      "a model left out for Enterprise pools falls back",
+			requested: "gemini-4-argon",
+			want:      "gemini-4-hydrogen-medium",
 		},
-		{name: "unknown falls back", requested: "claude-opus-4-1", want: "gemini-3.8-flash-medium"},
 		{
 			name:      "a composite id is no model",
-			requested: "gemini-4-argon-low",
+			requested: "gemini-4-carbon-low",
 			fields:    map[string]any{"output_config": map[string]any{"effort": "high"}},
-			want:      "gemini-3.8-flash-high",
+			want:      "gemini-4-hydrogen-high",
 		},
 		{
 			name:      "configured list and default",
@@ -984,18 +983,16 @@ func TestAgyID(t *testing.T) {
 		want      string
 		wantLevel string
 	}{
-		{model: "gemini-3.8-flash", level: "low", want: "gemini-3.8-flash-low", wantLevel: "low"},
+		{model: "gemini-4-carbon", level: "low", want: "gemini-4-carbon-low", wantLevel: "low"},
 		{model: "claude-opus-5-5", level: "high", want: "claude-opus-5-5-high", wantLevel: "high"},
-		{model: "gpt-oss-120b", level: "low", want: "gpt-oss-120b-medium", wantLevel: "medium"},
-		{model: "gpt-oss-120b", level: "high", want: "gpt-oss-120b-medium", wantLevel: "medium"},
+		{model: "gemini-helium", level: "xhigh", want: "gemini-helium-xhigh", wantLevel: "xhigh"},
 		{model: "not-in-catalogue", level: "high", want: "not-in-catalogue-high", wantLevel: "high"},
 		{model: "gemini-4-neon", level: "xhigh", want: "gemini-4-neon-xhigh", wantLevel: "xhigh"},
 		{model: "gemini-4-hydrogen", level: "xhigh", want: "gemini-4-hydrogen-xhigh", wantLevel: "xhigh"},
 		{model: "gemini-4-neon", level: "low", want: "gemini-4-neon-low", wantLevel: "low"},
 		// A model without the fourth level takes its nearest lighter one, not its lightest.
-		{model: "gemini-4-argon", level: "xhigh", want: "gemini-4-argon-high", wantLevel: "high"},
+		{model: "gemini-4-carbon", level: "xhigh", want: "gemini-4-carbon-high", wantLevel: "high"},
 		{model: "claude-opus-5-5", level: "xhigh", want: "claude-opus-5-5-high", wantLevel: "high"},
-		{model: "gpt-oss-120b", level: "xhigh", want: "gpt-oss-120b-medium", wantLevel: "medium"},
 		{model: "not-in-catalogue", level: "xhigh", want: "not-in-catalogue-high", wantLevel: "high"},
 	}
 
@@ -1016,7 +1013,7 @@ func TestContinuationKeepsTheSessionLevel(t *testing.T) {
 	first := userText("SCRIPT:tool")
 
 	resp := b.post(t, map[string]any{
-		"model":         "gemini-4-argon",
+		"model":         "gemini-4-carbon",
 		"output_config": map[string]any{"effort": "low"},
 		"tools":         readFileTool,
 		"messages":      first,
@@ -1030,7 +1027,7 @@ func TestContinuationKeepsTheSessionLevel(t *testing.T) {
 	)
 
 	resp = b.post(t, map[string]any{
-		"model":         "gemini-4-argon",
+		"model":         "gemini-4-carbon",
 		"output_config": map[string]any{"effort": "high"},
 		"tools":         readFileTool,
 		"messages":      messages,
@@ -1040,7 +1037,7 @@ func TestContinuationKeepsTheSessionLevel(t *testing.T) {
 	b.waitIdle(t)
 
 	line := logs.String()
-	if strings.Count(line, `agy_model="gemini-4-argon-low" level=low `) != 2 || strings.Contains(line, "level=high") {
+	if strings.Count(line, `agy_model="gemini-4-carbon-low" level=low `) != 2 || strings.Contains(line, "level=high") {
 		t.Fatalf("want both requests on the opening level:\n%s", line)
 	}
 }
@@ -1161,7 +1158,7 @@ func TestCleanAgentFileExistsWhenAgySessionOpens(t *testing.T) {
 			want: []string{
 				"tools: [search_web]\n",
 				`mcpServers: [{"name":"client","tools":{"odd \"name\": x":{"eager":true},` +
-					`"read_file":{"eager":true},"write_file":{"eager":true}}}]` + "\n",
+					`"read_file":{"eager":true},"read_more":{"eager":true},"write_file":{"eager":true}}}]` + "\n",
 			},
 		},
 		{
@@ -1809,15 +1806,14 @@ func TestCountTokensModelsAndProbes(t *testing.T) {
 	want := []listed{
 		{Type: "model", ID: "claude-opus-5-5", DisplayName: "Claude Opus 5.5"},
 		{Type: "model", ID: "claude-sonnet-5-5", DisplayName: "Claude Sonnet 5.5"},
-		{Type: "model", ID: "gemini-3.8-flash", DisplayName: "Gemini 3.8 Flash"},
-		{Type: "model", ID: "gemini-4-argon", DisplayName: "Gemini 4 Argon"},
+		{Type: "model", ID: "gemini-4-carbon", DisplayName: "Gemini 4 Carbon"},
 		{Type: "model", ID: "gemini-4-hydrogen", DisplayName: "Gemini 4 Hydrogen"},
 		{Type: "model", ID: "gemini-4-neon", DisplayName: "Gemini 4 Neon"},
-		{Type: "model", ID: "gpt-oss-120b", DisplayName: "GPT-OSS 120B"},
+		{Type: "model", ID: "gemini-helium", DisplayName: "Gemini Helium"},
 	}
 
 	if !slices.Equal(models.Data, want) || models.HasMore ||
-		models.FirstID != "claude-opus-5-5" || models.LastID != "gpt-oss-120b" {
+		models.FirstID != "claude-opus-5-5" || models.LastID != "gemini-helium" {
 		t.Fatalf("models = %+v", models)
 	}
 

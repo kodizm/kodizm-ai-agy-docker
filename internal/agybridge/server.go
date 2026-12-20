@@ -45,19 +45,19 @@ var (
 	extraLevels    = []string{levelLow, levelMedium, levelHigh, levelXHigh}
 )
 
-// catalogue is what the bridge advertises by default, with the thinking
-// levels agy takes for each (read from agy 1.5.14: Gemini 4 Neon and Hydrogen
-// add Extra High, `xhigh`). Gemini 4 Carbon is left out on purpose: Google
-// serves it to Ultra and Enterprise only, so an advertised Carbon would fail on
-// a Pro pool. An Ultra pool lists it in AGY_BRIDGE_MODELS.
+// catalogue is what the bridge advertises by default: the models agy 1.6.1
+// lists for an AI Pro account (`agy models`), with the thinking levels it
+// takes for each (Neon, Helium and Hydrogen add Extra High, `xhigh`). Gemini 4
+// Argon and 3.8 Flash are left out on purpose: Google serves them to
+// Enterprise only, so an advertised one would fail on a Pro pool. An
+// Enterprise pool lists them in AGY_BRIDGE_MODELS.
 var catalogue = []baseModel{
-	{id: "gemini-4-argon", displayName: "Gemini 4 Argon", levels: standardLevels},
 	{id: "gemini-4-neon", displayName: "Gemini 4 Neon", levels: extraLevels},
+	{id: "gemini-4-carbon", displayName: "Gemini 4 Carbon", levels: standardLevels},
+	{id: "gemini-helium", displayName: "Gemini Helium", levels: extraLevels},
 	{id: "gemini-4-hydrogen", displayName: "Gemini 4 Hydrogen", levels: extraLevels},
-	{id: "gemini-3.8-flash", displayName: "Gemini 3.8 Flash", levels: standardLevels},
 	{id: "claude-opus-5-5", displayName: "Claude Opus 5.5", levels: standardLevels},
 	{id: "claude-sonnet-5-5", displayName: "Claude Sonnet 5.5", levels: standardLevels},
-	{id: "gpt-oss-120b", displayName: "GPT-OSS 120B", levels: []string{levelMedium}},
 }
 
 // lookupModel finds a base model in the catalogue; a configured id agy may
@@ -149,9 +149,9 @@ type Config struct {
 	Homes string
 }
 
-// checkBaseModel refuses an agy composite id such as gemini-3.8-flash-low: the
+// checkBaseModel refuses an agy composite id such as gemini-4-hydrogen-low: the
 // bridge appends the level itself, so it would reach agy as
-// gemini-3.8-flash-low-medium and every request would fail.
+// gemini-4-hydrogen-low-medium and every request would fail.
 func checkBaseModel(key, id string) error {
 	for _, level := range levelOrder {
 		if strings.HasSuffix(id, "-"+level) {
@@ -167,7 +167,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		Listen:        envOr(getenv, "AGY_BRIDGE_LISTEN", "127.0.0.1:8095"),
 		AgyBin:        envOr(getenv, "AGY_BIN", "agy"),
-		DefaultModel:  envOr(getenv, "AGY_BRIDGE_DEFAULT_MODEL", "gemini-3.8-flash"),
+		DefaultModel:  envOr(getenv, "AGY_BRIDGE_DEFAULT_MODEL", "gemini-4-hydrogen"),
 		APIKey:        getenv("AGY_BRIDGE_API_KEY"),
 		ScrubFile:     getenv("AGY_BRIDGE_SCRUB_FILE"),
 		TokenFile:     getenv("AGY_BRIDGE_TOKEN_FILE"),

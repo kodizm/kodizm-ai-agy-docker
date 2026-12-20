@@ -13,25 +13,60 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // stubCallTimeout outlasts the bridge's own hold on a tool call, so the
 // bridge, not the stub, decides when a call has waited too long.
 const stubCallTimeout = 30 * time.Minute
 
+// readMoreLimit bounds one part of a tool result in bytes, cut notice
+// included. It stays clear of agy's 10240-byte cut, past which agy spills the
+// rest to a file the model cannot read.
+const readMoreLimit = 9000
+
+// maxHeldBytes caps the remainders one stub holds for read_more.
+const maxHeldBytes = 16 << 20
+
 // mcpStub is the stdio MCP server agy starts for the client's tools. It
 // lists the tools the bridge wrote to TOOLS_FILE and forwards every call to
 // the bridge's unix socket BRIDGE_SOCKET for session BRIDGE_SESSION, blocking
-// until the bridge has the client's result.
+// until the bridge has the client's result. A result longer than one part is
+// answered in parts: the stub holds the rest and serves it on read_more.
 type mcpStub struct {
 	tools   json.RawMessage
 	callURL string
 	client  *http.Client
 
+	// ownReadMore is set when the tools file lists the bridge's read_more,
+	// which the stub answers itself and never forwards.
+	ownReadMore bool
+	held        heldOutputs
+
 	writeMu sync.Mutex
 	out     io.Writer
+}
+
+// heldOutput is the part of one cut result the model has not read yet.
+type heldOutput struct {
+	rest  string
+	total int
+}
+
+// heldOutputs keeps cut results under short handles (o1, o2, ...) for
+// read_more. Calls run concurrently, so every access holds mu. Past
+// maxHeldBytes the handle touched longest ago goes first.
+type heldOutputs struct {
+	mu    sync.Mutex
+	next  int
+	byID  map[string]heldOutput
+	order []string
+	bytes int
 }
 
 type textContent struct {
@@ -52,8 +87,9 @@ func RunMCPStub(ctx context.Context, in io.Reader, out io.Writer, getenv func(st
 		return fmt.Errorf("mcp stub tools: %w", err)
 	}
 
-	if !json.Valid(tools) {
-		return errors.New("mcp stub tools: TOOLS_FILE is not valid JSON")
+	var listed []mcpTool
+	if err := json.Unmarshal(tools, &listed); err != nil {
+		return fmt.Errorf("mcp stub tools: %w", err)
 	}
 
 	socket, session := getenv("BRIDGE_SOCKET"), getenv("BRIDGE_SESSION")
@@ -78,6 +114,9 @@ func RunMCPStub(ctx context.Context, in io.Reader, out io.Writer, getenv func(st
 			Transport: transport,
 			Timeout:   stubCallTimeout,
 		},
+		ownReadMore: slices.ContainsFunc(listed, func(tool mcpTool) bool {
+			return tool.Name == readMoreName && tool.Description == readMoreDescription
+		}),
 		out: out,
 	}
 
@@ -153,31 +192,60 @@ func (s *mcpStub) initializeResult(params json.RawMessage) map[string]any {
 	}
 }
 
+// call answers one tools/call: the bridge's read_more from the held
+// remainders, any other tool through the bridge, cut to its first part.
 func (s *mcpStub) call(ctx context.Context, params json.RawMessage) callToolResult {
-	result, err := s.forward(ctx, params)
-	if err != nil {
-		result = toolResult{Text: "bridge error: " + err.Error(), IsError: true}
-	}
-
-	return callToolResult{
-		Content: []textContent{{Type: "text", Text: result.Text}},
-		IsError: result.IsError,
-	}
-}
-
-func (s *mcpStub) forward(ctx context.Context, params json.RawMessage) (toolResult, error) {
 	var p struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
 	}
 
 	if err := json.Unmarshal(params, &p); err != nil {
-		return toolResult{}, fmt.Errorf("tools/call params: %w", err)
+		return textResult("bridge error: tools/call params: "+err.Error(), true)
 	}
 
+	if s.ownReadMore && p.Name == readMoreName {
+		return s.readMore(p.Arguments)
+	}
+
+	result, err := s.forward(ctx, p.Name, p.Arguments)
+	if err != nil {
+		result = toolResult{Text: "bridge error: " + err.Error(), IsError: true}
+	}
+
+	return textResult(s.held.first(result.Text), result.IsError)
+}
+
+// readMore answers the bridge's read_more. agy adds argument properties of
+// its own, such as toolSummary; only the handle counts.
+func (s *mcpStub) readMore(args json.RawMessage) callToolResult {
+	var a struct {
+		Handle string `json:"handle"`
+	}
+
+	if err := json.Unmarshal(compactJSON(args), &a); err != nil {
+		return textResult(readMoreName+" arguments: "+err.Error(), true)
+	}
+
+	part, ok := s.held.more(a.Handle)
+	if !ok {
+		return textResult(fmt.Sprintf("There is no more output for handle %q.", a.Handle), true)
+	}
+
+	return textResult(part, false)
+}
+
+func textResult(text string, isError bool) callToolResult {
+	return callToolResult{
+		Content: []textContent{{Type: "text", Text: text}},
+		IsError: isError,
+	}
+}
+
+func (s *mcpStub) forward(ctx context.Context, name string, arguments json.RawMessage) (toolResult, error) {
 	body, err := json.Marshal(map[string]any{
-		"name":      p.Name,
-		"arguments": compactJSON(p.Arguments),
+		"name":      name,
+		"arguments": compactJSON(arguments),
 	})
 	if err != nil {
 		return toolResult{}, err
@@ -222,4 +290,106 @@ func (s *mcpStub) reply(id json.RawMessage, result any) {
 	if _, err := s.out.Write(append(line, '\n')); err != nil {
 		log.Printf("mcp stub: write reply: %v", err)
 	}
+}
+
+// first returns text unchanged when it fits one part, else its first part
+// with a cut notice, holding the rest under a new handle.
+func (h *heldOutputs) first(text string) string {
+	if len(text) <= readMoreLimit {
+		return text
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.next++
+	handle := "o" + strconv.Itoa(h.next)
+
+	part, rest := cutPart(text, handle, len(text))
+	h.hold(handle, heldOutput{rest: rest, total: len(text)})
+
+	return part
+}
+
+// more returns the next part held under handle, false when the handle is
+// unknown, finished or dropped. The last part carries no cut notice and
+// frees the handle.
+func (h *heldOutputs) more(handle string) (string, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	held, ok := h.byID[handle]
+	if !ok {
+		return "", false
+	}
+
+	h.release(handle)
+
+	if len(held.rest) <= readMoreLimit {
+		return held.rest, true
+	}
+
+	part, rest := cutPart(held.rest, handle, held.total)
+	h.hold(handle, heldOutput{rest: rest, total: held.total})
+
+	return part, true
+}
+
+// hold stores out under handle as the newest entry, dropping the oldest
+// entries while the total would pass maxHeldBytes. A single remainder above
+// the cap is still held, since dropping it would lose the result being read.
+func (h *heldOutputs) hold(handle string, out heldOutput) {
+	for len(h.order) > 0 && h.bytes+len(out.rest) > maxHeldBytes {
+		h.release(h.order[0])
+	}
+
+	if h.byID == nil {
+		h.byID = map[string]heldOutput{}
+	}
+
+	h.byID[handle] = out
+	h.order = append(h.order, handle)
+	h.bytes += len(out.rest)
+}
+
+func (h *heldOutputs) release(handle string) {
+	h.bytes -= len(h.byID[handle].rest)
+	delete(h.byID, handle)
+	h.order = slices.DeleteFunc(h.order, func(held string) bool { return held == handle })
+}
+
+// cutPart splits text, longer than readMoreLimit, into a part of at most
+// readMoreLimit bytes, cut notice included, and the rest. It cuts after the
+// last newline in the second half of the window so lines stay whole, else at
+// a rune boundary. total is the whole result's length, so the notice counts
+// what has been shown across parts.
+func cutPart(text, handle string, total int) (part, rest string) {
+	// The notice with every count at total is the longest it can get.
+	window := readMoreLimit - len("\n"+cutNotice(handle, total, total, total))
+
+	end := window
+	if nl := strings.LastIndexByte(text[:window], '\n'); nl >= window/2 {
+		end = nl + 1
+	} else {
+		// Decoded JSON text is valid UTF-8, so a rune start is at most three bytes back.
+		for !utf8.RuneStart(text[end]) {
+			end--
+		}
+	}
+
+	shown := total - len(text) + end
+
+	return text[:end] + "\n" + cutNotice(handle, shown, total-shown, total), text[end:]
+}
+
+func cutNotice(handle string, shown, left, total int) string {
+	return fmt.Sprintf(
+		`[Output cut: %d of %d bytes shown so far, %d left. `+
+			`Call %s with {"handle": "%s"} for the next part.]`,
+		shown,
+		total,
+		left,
+		readMoreName,
+		handle,
+	)
 }
