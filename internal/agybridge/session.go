@@ -113,6 +113,18 @@ func (u agyUsage) plus(o agyUsage) agyUsage {
 	}
 }
 
+// atLeast keeps, field by field, the larger of the two usages.
+func (u agyUsage) atLeast(o agyUsage) agyUsage {
+	return agyUsage{
+		InputTokens:       max(u.InputTokens, o.InputTokens),
+		OutputTokens:      max(u.OutputTokens, o.OutputTokens),
+		CachedReadTokens:  max(u.CachedReadTokens, o.CachedReadTokens),
+		CachedWriteTokens: max(u.CachedWriteTokens, o.CachedWriteTokens),
+		ThoughtTokens:     max(u.ThoughtTokens, o.ThoughtTokens),
+		TotalTokens:       max(u.TotalTokens, o.TotalTokens),
+	}
+}
+
 // agyOverheadTokens is what agy reads on every model call besides the request
 // itself: its own base prompt and agent definition in clean mode. A plain reply
 // to a 100 byte request reads 458 input tokens from agy, a quarter of the body
@@ -267,8 +279,11 @@ type session struct {
 	answerFrom  atomic.Int64
 
 	// nudged marks a turn that ended with nothing for the client to read and
-	// was asked once more, in the same agy session, for a visible answer.
-	nudged atomic.Bool
+	// was asked once more, in the same agy session, for a visible answer;
+	// nudgeUnlogged is set with it and taken by the response carrying the
+	// nudge's output, the only one whose request line names it.
+	nudged        atomic.Bool
+	nudgeUnlogged atomic.Bool
 
 	// agyToolCalls counts the tool_call updates agy sent: a turn that made
 	// any made more than one model call, so its usage total is not one call's.
@@ -279,12 +294,15 @@ type session struct {
 	reportedOut atomic.Int64
 
 	// usageMu guards seenUsage, the running total agy's usage_updates add up
-	// to for the prompt, sentUsage, the part of it responses already
-	// reported, usageSeen, whether any update counted, fromUsed, whether the
-	// total is the sum of per-call `used` counts, kept as input, and
-	// estimated, whether a response of the turn already reported an estimate.
+	// to for the turn, usageBase, the total of the turn's finished prompts,
+	// which agy's running total of the current prompt counts from, sentUsage,
+	// the part of it responses already reported, usageSeen, whether any update
+	// counted, fromUsed, whether the total is the sum of per-call `used`
+	// counts, kept as input, and estimated, whether a response of the turn
+	// already reported an estimate.
 	usageMu   sync.Mutex
 	seenUsage agyUsage
+	usageBase agyUsage
 	sentUsage agyUsage
 	usageSeen bool
 	fromUsed  bool
@@ -619,7 +637,7 @@ func (s *session) onUsage(update usageUpdate) {
 	defer s.usageMu.Unlock()
 
 	if update.total != nil {
-		s.seenUsage, s.usageSeen, s.fromUsed = *update.total, true, false
+		s.seenUsage, s.usageSeen, s.fromUsed = s.usageBase.plus(*update.total), true, false
 
 		return
 	}
@@ -631,6 +649,27 @@ func (s *session) onUsage(update usageUpdate) {
 	s.seenUsage.InputTokens += update.used
 	s.seenUsage.TotalTokens += update.used
 	s.usageSeen, s.fromUsed = true, true
+}
+
+// nextPrompt readies the usage for another session/prompt of the turn after
+// one that ended with finished, agy's total for it. agy starts its running
+// total over with every prompt, so the turn's total so far becomes the base
+// later totals count from (a sum of used counts never starts over). The
+// finished prompt's context is marked reported: the response the next prompt
+// answers in reports that prompt's context alone, as one context, while the
+// finished prompt's output not yet reported still goes out with it.
+func (s *session) nextPrompt(finished agyUsage) {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+
+	if !s.fromUsed {
+		s.seenUsage = s.seenUsage.atLeast(s.usageBase.plus(finished))
+		s.usageBase = s.seenUsage
+	}
+
+	s.sentUsage.InputTokens = max(s.sentUsage.InputTokens, s.seenUsage.InputTokens)
+	s.sentUsage.CachedReadTokens = max(s.sentUsage.CachedReadTokens, s.seenUsage.CachedReadTokens)
+	s.sentUsage.CachedWriteTokens = max(s.sentUsage.CachedWriteTokens, s.seenUsage.CachedWriteTokens)
 }
 
 // usageDelta is what agy's model calls used since the previous response of
@@ -669,14 +708,7 @@ func (s *session) usageDelta(final *agyUsage) (agyUsage, bool) {
 			}
 		}
 
-		current = agyUsage{
-			InputTokens:       max(current.InputTokens, final.InputTokens),
-			OutputTokens:      max(current.OutputTokens, final.OutputTokens),
-			CachedReadTokens:  max(current.CachedReadTokens, final.CachedReadTokens),
-			CachedWriteTokens: max(current.CachedWriteTokens, final.CachedWriteTokens),
-			ThoughtTokens:     max(current.ThoughtTokens, final.ThoughtTokens),
-			TotalTokens:       max(current.TotalTokens, final.TotalTokens),
-		}
+		current = current.atLeast(*final)
 	}
 
 	delta := agyUsage{
@@ -1138,7 +1170,7 @@ func (srv *Server) converse(s *session, spec sessionSpec) (turnEnd, error) {
 		defer s.watch(a, srv.cfg.SilenceTimeout)()
 	}
 
-	mapped, used, err := s.prompt(a, turn)
+	result, mapped, err := s.prompt(a, turn)
 	if err != nil {
 		return turnEnd{}, err
 	}
@@ -1155,22 +1187,25 @@ func (srv *Server) converse(s *session, spec sessionSpec) (turnEnd, error) {
 	// held call answers once the turn is gone, so the whole conversation would
 	// replay. agy keeps the session's context, so the session is asked once
 	// more, in the client's own words, and its answer joins the same response.
-	if mapped == "end_turn" && s.textBytes.Load() == s.answerFrom.Load() {
+	// A refusal or a cancel agy folds into end_turn is its answer, not silence.
+	used := result.Usage
+
+	if result.StopReason == "end_turn" && s.textBytes.Load() == s.answerFrom.Load() {
 		s.nudged.Store(true)
+		s.nudgeUnlogged.Store(true)
+		s.nextPrompt(used)
 
 		nudge := map[string]any{
 			"sessionId": opened.SessionID,
 			"prompt":    textPrompt(nudgeText).forAgent(a.prompts),
 		}
 
-		var more agyUsage
-
-		mapped, more, err = s.prompt(a, nudge)
+		result, mapped, err = s.prompt(a, nudge)
 		if err != nil {
 			return turnEnd{}, err
 		}
 
-		used = used.plus(more)
+		used = used.plus(result.Usage)
 	}
 
 	return turnEnd{stopReason: mapped, usage: used}, nil
@@ -1180,12 +1215,12 @@ func (srv *Server) converse(s *session, spec sessionSpec) (turnEnd, error) {
 // word, so the model reads the request the client would have made.
 const nudgeText = "[Your previous response had no visible output. Please continue and produce a user-visible response.]"
 
-// prompt runs one session/prompt to its end and returns the stop reason the
-// client is told, with agy's usage for it.
-func (s *session) prompt(a *agent, params map[string]any) (string, agyUsage, error) {
+// prompt runs one session/prompt to its end and returns agy's result with the
+// stop reason the client is told.
+func (s *session) prompt(a *agent, params map[string]any) (promptResult, string, error) {
 	var result promptResult
 	if err := a.call(s.ctx, "session/prompt", params, &result); err != nil {
-		return "", agyUsage{}, err
+		return promptResult{}, "", err
 	}
 
 	// stopReason folds every reason but max_tokens into end_turn, so a refusal
@@ -1195,7 +1230,7 @@ func (s *session) prompt(a *agent, params map[string]any) (string, agyUsage, err
 		log.Printf("session %s: agy stopReason=%q reported as %s", s.tag, result.StopReason, mapped)
 	}
 
-	return mapped, result.Usage, nil
+	return result, mapped, nil
 }
 
 func (srv *Server) sessionParams(s *session, spec sessionSpec) (newSessionParams, error) {

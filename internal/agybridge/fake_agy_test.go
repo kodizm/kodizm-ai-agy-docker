@@ -618,6 +618,19 @@ func (f *fakeAgy) end(id json.RawMessage, stopReason string, in, out int) {
 	})
 }
 
+// endCached ends the prompt with agy 1.6.1's usage, cache reads apart.
+func (f *fakeAgy) endCached(id json.RawMessage, in, cachedRead, out int) {
+	f.bridge.respond(id, map[string]any{
+		"stopReason": "end_turn",
+		"usage": map[string]int{
+			"inputTokens":      in,
+			"cachedReadTokens": cachedRead,
+			"outputTokens":     out,
+			"totalTokens":      in + cachedRead + out,
+		},
+	})
+}
+
 // callTool runs one MCP tool call through the stub and renders its answer.
 func (f *fakeAgy) callTool(args map[string]any) string {
 	if len(f.tools) == 0 {
@@ -898,7 +911,7 @@ func (f *fakeAgy) prompt(id json.RawMessage, prompt, script string, followUp boo
 	case "thinktwice":
 		f.think()
 		f.end(id, "end_turn", 5, 2)
-	case "toolthink":
+	case "toolthink", "texttoolthink":
 		// After its last tool call the model ends with thoughts alone, as a review agent did in production.
 		if followUp {
 			f.chunk("Reviewed.")
@@ -907,10 +920,51 @@ func (f *fakeAgy) prompt(id json.RawMessage, prompt, script string, followUp boo
 			return
 		}
 
-		// No text before the call: it could land in either response, and the second must stay silent.
+		// Text before the call has a moment to reach the bridge first, or it could land in the second response,
+		// which must stay silent.
+		if script == "texttoolthink" {
+			f.chunk("Let me look.")
+			time.Sleep(fakeDripGap)
+		}
+
 		f.callTool(map[string]any{"path": "a.txt"})
 		f.think()
 		f.end(id, "end_turn", 20, 9)
+	case "refusal":
+		// agy reports a refusal, which the client is told as end_turn, with thoughts alone.
+		f.think()
+		f.end(id, "refusal", 5, 2)
+	case "usagethink":
+		// agy 1.6.1 starts the running total over with every session/prompt, the nudge included.
+		if followUp {
+			f.turnUsage(100, 1000, 5)
+			f.chunk("Visible after the nudge.")
+			f.endCached(id, 100, 1000, 5)
+
+			return
+		}
+
+		f.turnUsage(1000, 0, 20)
+		f.think()
+		f.endCached(id, 1000, 0, 20)
+	case "usagetoolthink":
+		// Four model calls of contexts 1000, 1100, 1150 and 1200 with outputs 20, 15, 10 and 12: one call before
+		// each tool call and one ending each prompt, the nudge answering with a tool call of its own.
+		if followUp {
+			f.turnUsage(250, 900, 10)
+			said := f.callTool(map[string]any{"path": "b.txt"})
+			f.turnUsage(550, 1800, 22)
+			f.chunk("Tool said: " + said)
+			f.endCached(id, 550, 1800, 22)
+
+			return
+		}
+
+		f.turnUsage(1000, 0, 20)
+		f.callTool(map[string]any{"path": "a.txt"})
+		f.turnUsage(1200, 900, 35)
+		f.think()
+		f.endCached(id, 1200, 900, 35)
 	case "thinktool":
 		// Asked again, the model calls a tool instead of answering.
 		if followUp {

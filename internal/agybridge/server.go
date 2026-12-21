@@ -616,8 +616,8 @@ type requestLog struct {
 	attempts  int
 	affinity  string
 	continued bool
-	// nudged marks a response from a turn that ended without visible text and
-	// was asked once more, in its own agy session, for an answer.
+	// nudged marks the response carrying the answer to a nudge: its turn ended
+	// without visible text and was asked once more, in its own agy session.
 	nudged bool
 	// extra marks tool results replayed because media a held turn cannot take
 	// came beside or inside them.
@@ -823,7 +823,7 @@ func (srv *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 
 	rl.denied += s.denied.Load() - deniedBefore
 	rl.cleanupFailed += s.cleanupFailed.Load()
-	rl.nudged = s.nudged.Load()
+	rl.nudged = s.nudgeUnlogged.Swap(false)
 
 	switch {
 	case errors.Is(err, errClientGone):
@@ -888,7 +888,7 @@ func (srv *Server) responseUsage(s *session, end turnEnd, rl *requestLog, bodyBy
 	// The nudge is one more model call, so a nudged turn's total is never one
 	// call's context.
 	extraCalls := int(rl.agyToolCalls)
-	if rl.nudged {
+	if s.nudged.Load() {
 		extraCalls++
 	}
 
