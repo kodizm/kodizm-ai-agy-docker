@@ -355,6 +355,13 @@ type fakeAgy struct {
 
 	// blocks is the session/prompt content as the bridge sent it.
 	blocks json.RawMessage
+
+	// promptMu guards prompts, the text of every session/prompt so far, and
+	// script, the last one a prompt named: a later prompt naming none, such as
+	// the bridge's nudge, runs that script's follow-up.
+	promptMu sync.Mutex
+	prompts  []string
+	script   string
 }
 
 // fakeAgentFile describes the clean agent file as agy would find it.
@@ -508,10 +515,11 @@ func (f *fakeAgy) handle(m rpcMessage) {
 		}
 
 		f.blocks = p.Prompt
+		script, followUp := f.notePrompt(text.String())
 
 		// The prompt runs beside the read loop so answers to the fake's own
 		// requests (permission, nothing else) still arrive.
-		go f.prompt(m.ID, text.String())
+		go f.prompt(m.ID, text.String(), script, followUp)
 	default:
 		if hasID(m.ID) {
 			f.bridge.respond(m.ID, map[string]any{})
@@ -685,22 +693,54 @@ func hang() {
 	select {}
 }
 
-func (f *fakeAgy) prompt(id json.RawMessage, prompt string) {
+// notePrompt records the prompt where a test reads it, prompts-<pid> in the pid
+// dir, and picks its script: the one it names, or else the session's last one,
+// played as its follow-up.
+func (f *fakeAgy) notePrompt(prompt string) (script string, followUp bool) {
+	f.promptMu.Lock()
+	defer f.promptMu.Unlock()
+
+	f.prompts = append(f.prompts, prompt)
+
+	raw, _ := json.Marshal(f.prompts)
+	_ = os.WriteFile(filepath.Join(os.Getenv(fakePIDsEnv), "prompts-"+strconv.Itoa(os.Getpid())), raw, 0o600)
+
 	// The last script wins, so a replayed history follows its newest instruction.
-	script := ""
-	if i := strings.LastIndex(prompt, "SCRIPT:"); i >= 0 {
-		if fields := strings.Fields(prompt[i+len("SCRIPT:"):]); len(fields) > 0 {
-			script = fields[0]
+	i := strings.LastIndex(prompt, "SCRIPT:")
+	if i < 0 {
+		return f.script, f.script != ""
+	}
 
-			// "stderr <script>" leaves a line on stderr, then runs the script.
-			if script == "stderr" && len(fields) > 1 {
-				fmt.Fprintln(os.Stderr, "contact me at a@b.co")
+	if fields := strings.Fields(prompt[i+len("SCRIPT:"):]); len(fields) > 0 {
+		script = fields[0]
 
-				script = fields[1]
-			}
+		// "stderr <script>" leaves a line on stderr, then runs the script.
+		if script == "stderr" && len(fields) > 1 {
+			fmt.Fprintln(os.Stderr, "contact me at a@b.co")
+
+			script = fields[1]
 		}
 	}
 
+	f.script = script
+
+	return script, false
+}
+
+// think sends what a model that only thinks sends: thought chunks, one of them empty, and no message chunk.
+func (f *fakeAgy) think() {
+	for _, text := range []string{"Weighing the findings.", ""} {
+		f.bridge.notify("session/update", map[string]any{
+			"sessionId": "fake-session",
+			"update": map[string]any{
+				"sessionUpdate": "agent_thought_chunk",
+				"content":       map[string]string{"type": "text", "text": text},
+			},
+		})
+	}
+}
+
+func (f *fakeAgy) prompt(id json.RawMessage, prompt, script string, followUp bool) {
 	// An account in trouble answers every prompt with its banner, as Google
 	// answers every call of it.
 	if f.behaviour != "ok" {
@@ -844,6 +884,45 @@ func (f *fakeAgy) prompt(id json.RawMessage, prompt string) {
 		said := f.callTool(map[string]any{"path": "a.txt"})
 		f.chunk("Tool said: " + said)
 		f.end(id, "end_turn", 20, 9)
+	case "thinkonly":
+		// The model ends the turn with thoughts alone and answers in text when asked again.
+		if followUp {
+			f.chunk("Visible after the nudge.")
+			f.end(id, "end_turn", 4, 3)
+
+			return
+		}
+
+		f.think()
+		f.end(id, "end_turn", 5, 2)
+	case "thinktwice":
+		f.think()
+		f.end(id, "end_turn", 5, 2)
+	case "toolthink":
+		// After its last tool call the model ends with thoughts alone, as a review agent did in production.
+		if followUp {
+			f.chunk("Reviewed.")
+			f.end(id, "end_turn", 4, 3)
+
+			return
+		}
+
+		// No text before the call: it could land in either response, and the second must stay silent.
+		f.callTool(map[string]any{"path": "a.txt"})
+		f.think()
+		f.end(id, "end_turn", 20, 9)
+	case "thinktool":
+		// Asked again, the model calls a tool instead of answering.
+		if followUp {
+			said := f.callTool(map[string]any{"path": "b.txt"})
+			f.chunk("Tool said: " + said)
+			f.end(id, "end_turn", 4, 3)
+
+			return
+		}
+
+		f.think()
+		f.end(id, "end_turn", 5, 2)
 	case "tool2":
 		var (
 			wg      sync.WaitGroup

@@ -616,6 +616,9 @@ type requestLog struct {
 	attempts  int
 	affinity  string
 	continued bool
+	// nudged marks a response from a turn that ended without visible text and
+	// was asked once more, in its own agy session, for an answer.
+	nudged bool
 	// extra marks tool results replayed because media a held turn cannot take
 	// came beside or inside them.
 	extra bool
@@ -673,13 +676,13 @@ func (l *requestLog) write() {
 
 	log.Printf(
 		"%s model=%q agy_model=%q level=%s messages=%d tools=%d scrub_hits=%d session=%s "+
-			"account=%s attempts=%d affinity=%s continued=%t extra=%t "+
+			"account=%s attempts=%d affinity=%s continued=%t nudged=%t extra=%t "+
 			"tools_grew=%t token_near_expiry=%t orphan_results=%d denied=%d clean=%t cleanup_failed=%d "+
 			"agy_tool_calls=%d agy_usage=in:%d,out:%d,cr:%d,cw:%d,th:%d,total:%d reported=in:%d,out:%d outcome=%q "+
 			"reason=%s body_bytes=%d system_bytes=%d prompt_bytes=%d shrunk=%t tool_choice=%q max_tokens=%d "+
 			"seconds=%.2f",
 		l.id, l.model, l.agyModel, l.level, l.messages, l.tools, l.scrubHits, l.session,
-		account, l.attempts, affinity, l.continued, l.extra,
+		account, l.attempts, affinity, l.continued, l.nudged, l.extra,
 		l.toolsGrew, l.tokenNearExpiry, l.orphans, l.denied, l.clean, l.cleanupFailed,
 		l.agyToolCalls,
 		u.InputTokens, u.OutputTokens, u.CachedReadTokens, u.CachedWriteTokens, u.ThoughtTokens, u.TotalTokens,
@@ -820,6 +823,7 @@ func (srv *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 
 	rl.denied += s.denied.Load() - deniedBefore
 	rl.cleanupFailed += s.cleanupFailed.Load()
+	rl.nudged = s.nudged.Load()
 
 	switch {
 	case errors.Is(err, errClientGone):
@@ -881,9 +885,16 @@ func (srv *Server) responseUsage(s *session, end turnEnd, rl *requestLog, bodyBy
 		return agyUsage{InputTokens: 1, OutputTokens: out}
 	}
 
-	exact := !rl.continued && rl.agyToolCalls == 0
+	// The nudge is one more model call, so a nudged turn's total is never one
+	// call's context.
+	extraCalls := int(rl.agyToolCalls)
+	if rl.nudged {
+		extraCalls++
+	}
 
-	return reportedUsage(end, exact, bodyBytes, int(s.reportedOut.Load()), int(rl.agyToolCalls))
+	exact := !rl.continued && extraCalls == 0
+
+	return reportedUsage(end, exact, bodyBytes, int(s.reportedOut.Load()), extraCalls)
 }
 
 // openTurn resumes the agy turn the request's tool results belong to, or

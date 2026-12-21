@@ -101,6 +101,18 @@ func (u agyUsage) messages() usage {
 	}
 }
 
+// plus adds the usage of another session/prompt of the same turn.
+func (u agyUsage) plus(o agyUsage) agyUsage {
+	return agyUsage{
+		InputTokens:       u.InputTokens + o.InputTokens,
+		OutputTokens:      u.OutputTokens + o.OutputTokens,
+		CachedReadTokens:  u.CachedReadTokens + o.CachedReadTokens,
+		CachedWriteTokens: u.CachedWriteTokens + o.CachedWriteTokens,
+		ThoughtTokens:     u.ThoughtTokens + o.ThoughtTokens,
+		TotalTokens:       u.TotalTokens + o.TotalTokens,
+	}
+}
+
 // agyOverheadTokens is what agy reads on every model call besides the request
 // itself: its own base prompt and agent definition in clean mode. A plain reply
 // to a 100 byte request reads 458 input tokens from agy, a quarter of the body
@@ -247,6 +259,16 @@ type session struct {
 	// textBytes counts the answer text agy has streamed in the session. A turn
 	// that ends with a denied request and no text at all is a failure.
 	textBytes atomic.Int64
+
+	// relayedText counts the answer text drive handed to responses, and
+	// answerFrom is what it stood at when a response last ended at a tool call:
+	// text agy streamed past that point belongs to the response being written.
+	relayedText atomic.Int64
+	answerFrom  atomic.Int64
+
+	// nudged marks a turn that ended with nothing for the client to read and
+	// was asked once more, in the same agy session, for a visible answer.
+	nudged atomic.Bool
 
 	// agyToolCalls counts the tool_call updates agy sent: a turn that made
 	// any made more than one model call, so its usage total is not one call's.
@@ -699,6 +721,8 @@ func (s *session) drive(ctx context.Context, out responder, early <-chan time.Ti
 
 		switch e.kind {
 		case eventText:
+			s.relayedText.Add(int64(len(e.text)))
+
 			if err := out.text(e.text); err != nil {
 				return turnEnd{}, s.abandon(err)
 			}
@@ -711,6 +735,7 @@ func (s *session) drive(ctx context.Context, out responder, early <-chan time.Ti
 			// Park before the response goes out, so the client's next
 			// request always finds the turn parked and its calls shown.
 			s.reg.show(calls)
+			s.answerFrom.Store(s.relayedText.Load())
 			s.park()
 
 			return turnEnd{stopReason: "tool_use", calls: calls}, nil
@@ -1113,16 +1138,9 @@ func (srv *Server) converse(s *session, spec sessionSpec) (turnEnd, error) {
 		defer s.watch(a, srv.cfg.SilenceTimeout)()
 	}
 
-	var result promptResult
-	if err := a.call(s.ctx, "session/prompt", turn, &result); err != nil {
+	mapped, used, err := s.prompt(a, turn)
+	if err != nil {
 		return turnEnd{}, err
-	}
-
-	// stopReason folds every reason but max_tokens into end_turn, so a refusal
-	// or a cancel agy reported would otherwise leave no trace.
-	mapped := stopReason(result.StopReason)
-	if mapped != result.StopReason {
-		log.Printf("session %s: agy stopReason=%q reported as %s", s.tag, result.StopReason, mapped)
 	}
 
 	// 5. A turn that ended empty after a cancelled permission request answered
@@ -1132,7 +1150,52 @@ func (srv *Server) converse(s *session, spec sessionSpec) (turnEnd, error) {
 		return turnEnd{}, errPermissionDenied
 	}
 
-	return turnEnd{stopReason: mapped, usage: result.Usage}, nil
+	// 6. A response that ends the turn with thoughts alone comes back from
+	// Claude Code as a request asking for visible output, whose tool results no
+	// held call answers once the turn is gone, so the whole conversation would
+	// replay. agy keeps the session's context, so the session is asked once
+	// more, in the client's own words, and its answer joins the same response.
+	if mapped == "end_turn" && s.textBytes.Load() == s.answerFrom.Load() {
+		s.nudged.Store(true)
+
+		nudge := map[string]any{
+			"sessionId": opened.SessionID,
+			"prompt":    textPrompt(nudgeText).forAgent(a.prompts),
+		}
+
+		var more agyUsage
+
+		mapped, more, err = s.prompt(a, nudge)
+		if err != nil {
+			return turnEnd{}, err
+		}
+
+		used = used.plus(more)
+	}
+
+	return turnEnd{stopReason: mapped, usage: used}, nil
+}
+
+// nudgeText is what Claude Code 2.1.326 sends after an empty end_turn, word for
+// word, so the model reads the request the client would have made.
+const nudgeText = "[Your previous response had no visible output. Please continue and produce a user-visible response.]"
+
+// prompt runs one session/prompt to its end and returns the stop reason the
+// client is told, with agy's usage for it.
+func (s *session) prompt(a *agent, params map[string]any) (string, agyUsage, error) {
+	var result promptResult
+	if err := a.call(s.ctx, "session/prompt", params, &result); err != nil {
+		return "", agyUsage{}, err
+	}
+
+	// stopReason folds every reason but max_tokens into end_turn, so a refusal
+	// or a cancel agy reported would otherwise leave no trace.
+	mapped := stopReason(result.StopReason)
+	if mapped != result.StopReason {
+		log.Printf("session %s: agy stopReason=%q reported as %s", s.tag, result.StopReason, mapped)
+	}
+
+	return mapped, result.Usage, nil
 }
 
 func (srv *Server) sessionParams(s *session, spec sessionSpec) (newSessionParams, error) {
