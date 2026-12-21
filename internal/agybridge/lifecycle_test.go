@@ -1160,3 +1160,307 @@ func TestPermissionRequestForAClientToolIsAllowed(t *testing.T) {
 	resp := b.post(t, map[string]any{"model": "x", "tools": readFileTool, "messages": userText("SCRIPT:deniedempty")})
 	expectStatus(t, resp, http.StatusBadGateway)
 }
+
+// wantNudge is the follow-up Claude Code 2.1.326 sends after an empty end_turn, word for word.
+const wantNudge = "[Your previous response had no visible output. Please continue and produce a user-visible response.]"
+
+// prompts lists, for each fake agy the bridge spawned, the text of every session/prompt it got.
+func (b *bridge) prompts(t *testing.T) [][]string {
+	t.Helper()
+
+	var all [][]string
+
+	for _, name := range fakePIDs(t, "agy") {
+		if slices.Contains(b.agyBefore, name) {
+			continue
+		}
+
+		_, pid, _ := strings.Cut(filepath.Base(name), "-")
+
+		raw, err := os.ReadFile(filepath.Join(filepath.Dir(name), "prompts-"+pid))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var prompts []string
+		if err := json.Unmarshal(raw, &prompts); err != nil {
+			t.Fatal(err)
+		}
+
+		all = append(all, prompts)
+	}
+
+	return all
+}
+
+// assertNudged fails unless one agy ran the turn and got its prompt and then the nudge, nothing more.
+func assertNudged(t *testing.T, b *bridge) {
+	t.Helper()
+
+	prompts := b.prompts(t)
+	if len(prompts) != 1 || len(prompts[0]) != 2 || prompts[0][1] != wantNudge {
+		t.Fatalf("want one agy given its prompt and then the nudge, got %q", prompts)
+	}
+}
+
+// A turn agy ends with thoughts alone comes back from Claude Code as a request asking for visible output, which no
+// held call answers, so it would replay the whole conversation. The bridge asks the same agy session once more and
+// streams that answer into the same response.
+func TestEmptyEndTurnIsNudgedInTheSameSession(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run("stream="+strconv.FormatBool(stream), func(t *testing.T) {
+			logs := captureLog(t)
+			b := newBridge(t, nil)
+
+			text, calls, stop, use := b.turn(t, stream, userText("SCRIPT:thinkonly"))
+			if text != "Visible after the nudge." || len(calls) != 0 || stop != "end_turn" {
+				t.Fatalf("answered %q, calls %+v, stop %q", text, calls, stop)
+			}
+
+			// Both prompts are agy model calls: 2 output tokens for the thoughts, 3 for the answer.
+			if use.OutputTokens != 5 {
+				t.Fatalf("output tokens %d, want both prompts' 5", use.OutputTokens)
+			}
+
+			b.waitIdle(t)
+			assertNudged(t, b)
+
+			line := logLine(logs, `outcome="end_turn"`)
+			if !strings.Contains(line, " nudged=true ") || !strings.Contains(line, " orphan_results=0 ") {
+				t.Fatalf("want a nudge and no orphan in the request line:\n%s", line)
+			}
+		})
+	}
+}
+
+// The production case: the model's last tool call is answered, and the resumed turn ends with thoughts alone. The
+// nudge rides the held session, so the request after it never carries a result nobody holds.
+func TestEmptyEndAfterAToolResultIsNudged(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run("stream="+strconv.FormatBool(stream), func(t *testing.T) {
+			logs := captureLog(t)
+			b := newBridge(t, nil)
+			first := userText("SCRIPT:toolthink")
+
+			text, calls, _, _ := b.turn(t, stream, first)
+			messages := append(first, assistantCalls(text, calls), toolResultMessage(map[string]string{calls[0].id: "ok"}))
+
+			if got, _, stop, _ := b.turn(t, stream, messages); got != "Reviewed." || stop != "end_turn" {
+				t.Fatalf("continuation answered %q, stop %q", got, stop)
+			}
+
+			b.waitIdle(t)
+			assertNudged(t, b)
+
+			line := logLine(logs, `outcome="end_turn"`)
+			for _, want := range []string{" continued=true ", " nudged=true ", " orphan_results=0 "} {
+				if !strings.Contains(line, want) {
+					t.Fatalf("request line lacks %q:\n%s", want, line)
+				}
+			}
+
+			if first := logLine(logs, `outcome="tool_use"`); !strings.Contains(first, " nudged=false ") {
+				t.Fatalf("the tool_use response was not nudged:\n%s", first)
+			}
+		})
+	}
+}
+
+// A nudge that makes the model call a tool hands the call out like any other: the turn parks and the result
+// resumes it by its id.
+func TestNudgeToolCallParksAndResumes(t *testing.T) {
+	logs := captureLog(t)
+	b := newBridge(t, nil)
+	first := userText("SCRIPT:thinktool")
+
+	text, calls, stop, _ := b.turn(t, false, first)
+	if stop != "tool_use" || len(calls) != 1 || !strings.HasPrefix(calls[0].id, "toolu_") {
+		t.Fatalf("nudged turn ended %q with calls %+v", stop, calls)
+	}
+
+	messages := append(first, assistantCalls(text, calls), toolResultMessage(map[string]string{calls[0].id: "b body"}))
+
+	if got, _, stop, _ := b.turn(t, false, messages); got != "Tool said: b body" || stop != "end_turn" {
+		t.Fatalf("continuation answered %q, stop %q", got, stop)
+	}
+
+	if n := b.spawned(t); n != 1 {
+		t.Fatalf("agy started %d times, want once for the whole turn", n)
+	}
+
+	b.waitIdle(t)
+	assertNudged(t, b)
+
+	// Only the response that carried the nudge's output is marked.
+	if line := logLine(logs, `outcome="tool_use"`); !strings.Contains(line, " nudged=true ") {
+		t.Fatalf("want the nudged tool_use response marked:\n%s", line)
+	}
+
+	if line := logLine(logs, `outcome="end_turn"`); !strings.Contains(line, " nudged=false ") {
+		t.Fatalf("want the response after the resume unmarked:\n%s", line)
+	}
+}
+
+// The text before the last tool call went out with the tool_use response, so the response after the result is
+// still silent and gets the nudge.
+func TestEmptyEndAfterTextAndAToolResultIsNudged(t *testing.T) {
+	b := newBridge(t, nil)
+	first := userText("SCRIPT:texttoolthink")
+
+	text, calls, _, _ := b.turn(t, false, first)
+	if text != "Let me look." || len(calls) != 1 {
+		t.Fatalf("first response %q, calls %+v", text, calls)
+	}
+
+	messages := append(first, assistantCalls(text, calls), toolResultMessage(map[string]string{calls[0].id: "ok"}))
+
+	if got, _, stop, _ := b.turn(t, false, messages); got != "Reviewed." || stop != "end_turn" {
+		t.Fatalf("continuation answered %q, stop %q", got, stop)
+	}
+
+	b.waitIdle(t)
+	assertNudged(t, b)
+}
+
+// agy folds a refusal into end_turn for the client, but only a real end_turn is nudged.
+func TestRefusalWithoutTextIsNotNudged(t *testing.T) {
+	logs := captureLog(t)
+	b := newBridge(t, nil)
+
+	text, _, stop, _ := b.turn(t, false, userText("SCRIPT:refusal"))
+	if text != "" || stop != "end_turn" {
+		t.Fatalf("answered %q, stop %q", text, stop)
+	}
+
+	b.waitIdle(t)
+
+	if prompts := b.prompts(t); len(prompts) != 1 || len(prompts[0]) != 1 {
+		t.Fatalf("want one prompt and no nudge, got %q", prompts)
+	}
+
+	if line := logLine(logs, `outcome="end_turn"`); !strings.Contains(line, " nudged=false ") {
+		t.Fatalf("want no nudge in the request line:\n%s", line)
+	}
+}
+
+// contextOf is the input side of a usage, which Claude Code reads as the size of the context.
+func contextOf(use usage) int {
+	return use.InputTokens + use.CacheReadInputTokens + use.CacheCreationInputTokens
+}
+
+// agy 1.6.1 sends its running usage total and starts it over with every session/prompt. A nudged response reports
+// the nudge call's context alone, never the first prompt's beside it, and every output once.
+func TestNudgedResponseReportsOneContext(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run("stream="+strconv.FormatBool(stream), func(t *testing.T) {
+			b := newBridge(t, nil)
+
+			text, _, _, use := b.turn(t, stream, userText("SCRIPT:usagethink"))
+			if text != "Visible after the nudge." {
+				t.Fatalf("answered %q", text)
+			}
+
+			if contextOf(use) != 1100 || use.OutputTokens != 25 {
+				t.Fatalf("usage %+v, want the nudge call's context of 1100 and both outputs, 25", use)
+			}
+
+			b.waitIdle(t)
+		})
+	}
+}
+
+// A nudge answered with a tool call spans three responses: each reports its own call's context, and their outputs
+// add up to agy's total over both prompts.
+func TestNudgeToolCallUsageCountsEachCallOnce(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run("stream="+strconv.FormatBool(stream), func(t *testing.T) {
+			b := newBridge(t, nil)
+			messages := userText("SCRIPT:usagetoolthink")
+
+			var uses []usage
+
+			for _, result := range []string{"a body", "b body"} {
+				text, calls, stop, use := b.turn(t, stream, messages)
+				if stop != "tool_use" || len(calls) != 1 {
+					t.Fatalf("response %d ended %q with calls %+v", len(uses)+1, stop, calls)
+				}
+
+				uses = append(uses, use)
+				messages = append(messages, assistantCalls(text, calls), toolResultMessage(map[string]string{
+					calls[0].id: result,
+				}))
+			}
+
+			text, _, stop, use := b.turn(t, stream, messages)
+			if text != "Tool said: b body" || stop != "end_turn" {
+				t.Fatalf("last response %q, stop %q", text, stop)
+			}
+
+			uses = append(uses, use)
+			out := 0
+
+			for i, use := range uses {
+				if contextOf(use) > 1200 {
+					t.Fatalf("response %d reports a context of %d, more than any one call's: %+v", i+1, contextOf(use), uses)
+				}
+
+				out += use.OutputTokens
+			}
+
+			if out != 57 {
+				t.Fatalf("outputs add up to %d, want agy's 35 + 22: %+v", out, uses)
+			}
+
+			b.waitIdle(t)
+			assertNudged(t, b)
+		})
+	}
+}
+
+// A turn with visible text is never nudged, neither at its first end nor after a tool result.
+func TestTurnWithTextIsNotNudged(t *testing.T) {
+	logs := captureLog(t)
+	b := newBridge(t, nil)
+
+	if text, _, _, _ := b.turn(t, false, userText("SCRIPT:plain")); text != "Hello, world" {
+		t.Fatalf("answered %q", text)
+	}
+
+	first := userText("SCRIPT:tool")
+	text, calls, _, _ := b.turn(t, false, first)
+	messages := append(first, assistantCalls(text, calls), toolResultMessage(map[string]string{calls[0].id: "ok"}))
+
+	if got, _, _, _ := b.turn(t, false, messages); !strings.HasSuffix(got, "Tool said: ok") {
+		t.Fatalf("continuation answered %q", got)
+	}
+
+	b.waitIdle(t)
+
+	for _, prompts := range b.prompts(t) {
+		if len(prompts) != 1 {
+			t.Fatalf("an agy got %d prompts, want 1: %q", len(prompts), prompts)
+		}
+	}
+
+	if lines := logs.String(); strings.Contains(lines, "nudged=true") || strings.Count(lines, " nudged=false ") != 3 {
+		t.Fatalf("want three request lines, none nudged:\n%s", lines)
+	}
+}
+
+// A model that stays silent after the nudge too ends the response empty, as before: one nudge per turn.
+func TestDoublyEmptyTurnStopsAfterOneNudge(t *testing.T) {
+	logs := captureLog(t)
+	b := newBridge(t, nil)
+
+	text, calls, stop, _ := b.turn(t, false, userText("SCRIPT:thinktwice"))
+	if text != "" || len(calls) != 0 || stop != "end_turn" {
+		t.Fatalf("answered %q, calls %+v, stop %q", text, calls, stop)
+	}
+
+	b.waitIdle(t)
+	assertNudged(t, b)
+
+	if line := logLine(logs, `outcome="end_turn"`); !strings.Contains(line, " nudged=true ") {
+		t.Fatalf("want the nudge in the request line:\n%s", line)
+	}
+}
