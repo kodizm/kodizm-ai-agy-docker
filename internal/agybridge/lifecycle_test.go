@@ -1322,6 +1322,68 @@ func TestEmptyEndAfterTextAndAToolResultIsNudged(t *testing.T) {
 	assertNudged(t, b)
 }
 
+// Claude Code sees no visible output when no text block holds anything but whitespace, so a turn that ends with a
+// blank chunk is nudged like a silent one. The blank text already relayed stays in the response.
+func TestWhitespaceOnlyEndTurnIsNudged(t *testing.T) {
+	tests := []struct {
+		script string
+		want   string
+		nudged bool
+	}{
+		{script: "blankspace", want: " Visible after the nudge.", nudged: true},
+		{script: "blanklines", want: "\n\nVisible after the nudge.", nudged: true},
+		{script: "blankok", want: " ok "},
+	}
+
+	for _, tt := range tests {
+		for _, stream := range []bool{false, true} {
+			t.Run(tt.script+"/stream="+strconv.FormatBool(stream), func(t *testing.T) {
+				logs := captureLog(t)
+				b := newBridge(t, nil)
+
+				text, _, stop, _ := b.turn(t, stream, userText("SCRIPT:"+tt.script))
+				if text != tt.want || stop != "end_turn" {
+					t.Fatalf("answered %q, stop %q, want %q", text, stop, tt.want)
+				}
+
+				b.waitIdle(t)
+
+				if tt.nudged {
+					assertNudged(t, b)
+				} else if prompts := b.prompts(t); len(prompts) != 1 || len(prompts[0]) != 1 {
+					t.Fatalf("want one prompt and no nudge, got %q", prompts)
+				}
+
+				want := " nudged=" + strconv.FormatBool(tt.nudged) + " "
+				if line := logLine(logs, `outcome="end_turn"`); !strings.Contains(line, want) {
+					t.Fatalf("request line lacks %q:\n%s", want, line)
+				}
+			})
+		}
+	}
+}
+
+// Blank text before the last tool call and blank text after its result: the response after the result is still
+// empty to Claude Code, so it is nudged.
+func TestWhitespaceOnlyEndAfterAToolResultIsNudged(t *testing.T) {
+	b := newBridge(t, nil)
+	first := userText("SCRIPT:blanktoolthink")
+
+	text, calls, _, _ := b.turn(t, false, first)
+	if text != " " || len(calls) != 1 {
+		t.Fatalf("first response %q, calls %+v", text, calls)
+	}
+
+	messages := append(first, assistantCalls(text, calls), toolResultMessage(map[string]string{calls[0].id: "ok"}))
+
+	if got, _, stop, _ := b.turn(t, false, messages); got != "\n\nReviewed." || stop != "end_turn" {
+		t.Fatalf("continuation answered %q, stop %q", got, stop)
+	}
+
+	b.waitIdle(t)
+	assertNudged(t, b)
+}
+
 // agy folds a refusal into end_turn for the client, but only a real end_turn is nudged.
 func TestRefusalWithoutTextIsNotNudged(t *testing.T) {
 	logs := captureLog(t)

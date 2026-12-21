@@ -652,6 +652,21 @@ func (f *fakeAgy) callTool(args map[string]any) string {
 
 const fakeBannerDelay = 300 * time.Millisecond
 
+// fakeOpeningText and fakeClosingText are what a script streams before its tool call and before its end; an empty
+// chunk never reaches the bridge.
+var (
+	fakeOpeningText = map[string]string{
+		"texttoolthink":  "Let me look.",
+		"blanktoolthink": " ",
+	}
+	fakeClosingText = map[string]string{
+		"blankspace":     " ",
+		"blanklines":     "\n\n",
+		"blankok":        " ok ",
+		"blanktoolthink": "\n\n",
+	}
+)
+
 // fakeDripGap spaces the chunks of the drip script.
 const fakeDripGap = 100 * time.Millisecond
 
@@ -897,8 +912,8 @@ func (f *fakeAgy) prompt(id json.RawMessage, prompt, script string, followUp boo
 		said := f.callTool(map[string]any{"path": "a.txt"})
 		f.chunk("Tool said: " + said)
 		f.end(id, "end_turn", 20, 9)
-	case "thinkonly":
-		// The model ends the turn with thoughts alone and answers in text when asked again.
+	case "thinkonly", "blankspace", "blanklines", "blankok":
+		// The model ends the turn with thoughts and at most whitespace, and answers in text when asked again.
 		if followUp {
 			f.chunk("Visible after the nudge.")
 			f.end(id, "end_turn", 4, 3)
@@ -907,11 +922,12 @@ func (f *fakeAgy) prompt(id json.RawMessage, prompt, script string, followUp boo
 		}
 
 		f.think()
+		f.chunk(fakeClosingText[script])
 		f.end(id, "end_turn", 5, 2)
 	case "thinktwice":
 		f.think()
 		f.end(id, "end_turn", 5, 2)
-	case "toolthink", "texttoolthink":
+	case "toolthink", "texttoolthink", "blanktoolthink":
 		// After its last tool call the model ends with thoughts alone, as a review agent did in production.
 		if followUp {
 			f.chunk("Reviewed.")
@@ -922,13 +938,14 @@ func (f *fakeAgy) prompt(id json.RawMessage, prompt, script string, followUp boo
 
 		// Text before the call has a moment to reach the bridge first, or it could land in the second response,
 		// which must stay silent.
-		if script == "texttoolthink" {
-			f.chunk("Let me look.")
+		if opening := fakeOpeningText[script]; opening != "" {
+			f.chunk(opening)
 			time.Sleep(fakeDripGap)
 		}
 
 		f.callTool(map[string]any{"path": "a.txt"})
 		f.think()
+		f.chunk(fakeClosingText[script])
 		f.end(id, "end_turn", 20, 9)
 	case "refusal":
 		// agy reports a refusal, which the client is told as end_turn, with thoughts alone.
