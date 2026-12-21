@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 // Timings are variables so tests can shorten them.
@@ -272,9 +273,11 @@ type session struct {
 	// that ends with a denied request and no text at all is a failure.
 	textBytes atomic.Int64
 
-	// relayedText counts the answer text drive handed to responses, and
-	// answerFrom is what it stood at when a response last ended at a tool call:
-	// text agy streamed past that point belongs to the response being written.
+	// visibleText counts the visible bytes (visibleBytes) of the answer text agy
+	// has streamed, relayedText those drive handed to responses, and answerFrom
+	// what relayedText stood at when a response last ended at a tool call: text
+	// agy streamed past that point belongs to the response being written.
+	visibleText atomic.Int64
 	relayedText atomic.Int64
 	answerFrom  atomic.Int64
 
@@ -564,7 +567,22 @@ func (s *session) onChunk(text string) {
 	}
 
 	s.textBytes.Add(int64(len(text)))
+	s.visibleText.Add(visibleBytes(text))
 	s.events.push(event{kind: eventText, text: text})
+}
+
+// visibleBytes is the size of text without the whitespace around it, as
+// JavaScript's trim takes it off: Claude Code sees no visible output when no
+// text block holds anything after trim(), and asks again. JavaScript also
+// trims U+FEFF and keeps U+0085, where Go's unicode.IsSpace does the opposite;
+// past those two the sets match. Each chunk is measured alone: a sum over
+// chunks is zero exactly when their joined text trims to nothing.
+func visibleBytes(text string) int64 {
+	trimmed := strings.TrimFunc(text, func(r rune) bool {
+		return r == '\uFEFF' || (r != '\u0085' && unicode.IsSpace(r))
+	})
+
+	return int64(len(trimmed))
 }
 
 // fail records the session's first upstream failure and settles it with the
@@ -753,7 +771,7 @@ func (s *session) drive(ctx context.Context, out responder, early <-chan time.Ti
 
 		switch e.kind {
 		case eventText:
-			s.relayedText.Add(int64(len(e.text)))
+			s.relayedText.Add(visibleBytes(e.text))
 
 			if err := out.text(e.text); err != nil {
 				return turnEnd{}, s.abandon(err)
@@ -1190,7 +1208,7 @@ func (srv *Server) converse(s *session, spec sessionSpec) (turnEnd, error) {
 	// A refusal or a cancel agy folds into end_turn is its answer, not silence.
 	used := result.Usage
 
-	if result.StopReason == "end_turn" && s.textBytes.Load() == s.answerFrom.Load() {
+	if result.StopReason == "end_turn" && s.visibleText.Load() == s.answerFrom.Load() {
 		s.nudged.Store(true)
 		s.nudgeUnlogged.Store(true)
 		s.nextPrompt(used)
