@@ -1318,6 +1318,173 @@ func TestTrailingSystemMessagesDoNotBreakContinuation(t *testing.T) {
 	b.waitIdle(t)
 }
 
+// answerTools are a lookup and the tool a caller forces to get its answer.
+var answerTools = []map[string]any{
+	{"name": "read_file", "description": "Read a file", "input_schema": map[string]any{"type": "object"}},
+	{"name": "answer", "description": "Give the answer", "input_schema": map[string]any{"type": "object"}},
+}
+
+// forcedTurn posts messages with answerTools and a tool_choice, and returns the tool calls of the response.
+func (b *bridge) forcedTurn(t *testing.T, choice map[string]any, messages []map[string]any) []toolUse {
+	t.Helper()
+
+	resp := b.post(t, map[string]any{
+		"model": "x", "tools": answerTools, "tool_choice": choice, "messages": messages,
+	})
+	expectStatus(t, resp, http.StatusOK)
+
+	var calls []toolUse
+
+	for _, block := range decodeJSON[messageResponse](t, resp).Content {
+		if block.Type == "tool_use" {
+			calls = append(calls, toolUse{id: block.ID, name: block.Name, input: string(block.Input)})
+		}
+	}
+
+	return calls
+}
+
+// A caller that forces a tool reads its answer from that tool's call, so a call to any other one must never reach
+// it: the model is told which tool to call and stays in the same agy turn.
+func TestForcedToolChoiceHandsOutOnlyThatTool(t *testing.T) {
+	forced := map[string]any{"type": "tool", "name": "answer"}
+
+	t.Run("fresh turn", func(t *testing.T) {
+		b := newBridge(t, nil)
+
+		calls := b.forcedTurn(t, forced, userText("SCRIPT:lookups"))
+		if len(calls) != 1 || calls[0].name != "answer" {
+			t.Fatalf("tool calls = %+v, want only answer", calls)
+		}
+	})
+
+	t.Run("held turn", func(t *testing.T) {
+		logs := captureLog(t)
+		b := newBridge(t, nil)
+		messages := userText("SCRIPT:lookups")
+
+		// 1. A free choice still hands the lookup out.
+		calls := b.forcedTurn(t, map[string]any{"type": "any"}, messages)
+		if len(calls) != 1 || calls[0].name != "read_file" {
+			t.Fatalf("tool calls = %+v, want read_file", calls)
+		}
+
+		// 2. The next step forces the answer.
+		messages = append(messages,
+			assistantCalls("", calls),
+			toolResultMessage(map[string]string{calls[0].id: "file body"}),
+		)
+
+		calls = b.forcedTurn(t, forced, messages)
+		if len(calls) != 1 || calls[0].name != "answer" {
+			t.Fatalf("tool calls = %+v, want only answer", calls)
+		}
+
+		if n := b.spawned(t); n != 1 {
+			t.Fatalf("agy started %d times, want once for the whole turn", n)
+		}
+
+		// 3. The refusal is on the request line that forced the tool, and on no other.
+		if line := logs.String(); strings.Count(line, "forced_refused=1 ") != 1 {
+			t.Fatalf("want one request line with forced_refused=1:\n%s", line)
+		}
+	})
+}
+
+// The refusals are bounded: a model that never obeys must not spin on refused calls until the caller times out.
+func TestForcedToolChoiceGivesUpOnAModelThatIgnoresIt(t *testing.T) {
+	b := newBridge(t, nil)
+
+	calls := b.forcedTurn(t, map[string]any{"type": "tool", "name": "answer"}, userText("SCRIPT:stubborn"))
+	if len(calls) != 1 || calls[0].name != "read_file" || calls[0].input != `{"n":3}` {
+		t.Fatalf("tool calls = %+v, want the fourth read_file", calls)
+	}
+}
+
+func TestForcedToolChoiceEndsWithItsRequest(t *testing.T) {
+	b := newBridge(t, nil)
+	messages := userText("SCRIPT:answerfirst")
+
+	calls := b.forcedTurn(t, map[string]any{"type": "tool", "name": "answer"}, messages)
+	messages = append(messages,
+		assistantCalls("", calls),
+		toolResultMessage(map[string]string{calls[0].id: "noted"}),
+	)
+
+	calls = b.forcedTurn(t, map[string]any{"type": "any"}, messages)
+	if len(calls) != 1 || calls[0].name != "read_file" {
+		t.Fatalf("tool calls = %+v, want read_file", calls)
+	}
+}
+
+// Parallel calls are one model response: the model has read no refusal yet, so together they spend one of the three.
+func TestForcedToolChoiceRefusesParallelCallsAsOneRound(t *testing.T) {
+	for _, script := range []string{"lookburst", "mixed"} {
+		t.Run(script, func(t *testing.T) {
+			b := newBridge(t, nil)
+
+			calls := b.forcedTurn(t, map[string]any{"type": "tool", "name": "answer"}, userText("SCRIPT:"+script))
+			if len(calls) != 1 || calls[0].name != "answer" {
+				t.Fatalf("tool calls = %+v, want only answer", calls)
+			}
+		})
+	}
+}
+
+// A parallel call that lands after its response has left waits in the session, and must meet the choice of the
+// request that finds it there.
+func TestForcedToolChoiceRefusesACallLeftFromTheStepBefore(t *testing.T) {
+	b := newBridge(t, nil)
+	messages := userText("SCRIPT:straggler")
+
+	calls := b.forcedTurn(t, map[string]any{"type": "any"}, messages)
+	if len(calls) != 1 || calls[0].input != `{"n":0}` {
+		t.Fatalf("tool calls = %+v, want the first read_file alone", calls)
+	}
+
+	time.Sleep(400 * time.Millisecond)
+
+	messages = append(messages,
+		assistantCalls("", calls),
+		toolResultMessage(map[string]string{calls[0].id: "file body"}),
+	)
+
+	calls = b.forcedTurn(t, map[string]any{"type": "tool", "name": "answer"}, messages)
+	if len(calls) != 1 || calls[0].name != "answer" {
+		t.Fatalf("tool calls = %+v, want only answer", calls)
+	}
+}
+
+// A model that writes its answer as text is asked once more, for the tool by name.
+func TestForcedToolChoiceAsksAProseAnswerForTheTool(t *testing.T) {
+	b := newBridge(t, nil)
+
+	calls := b.forcedTurn(t, map[string]any{"type": "tool", "name": "answer"}, userText("SCRIPT:prose"))
+	if len(calls) != 1 || calls[0].name != "answer" || !strings.Contains(calls[0].input, "Call answer now") {
+		t.Fatalf("tool calls = %+v, want answer, asked for by name", calls)
+	}
+}
+
+// read_more is the bridge's own tool: the client never listed it and never sees a call to it.
+func TestForcedToolNameSkipsTheBridgesOwnReadMore(t *testing.T) {
+	tools := clientTools([]toolDef{{Name: "read_file"}})
+	req := &messagesRequest{ToolChoice: json.RawMessage(`{"type":"tool","name":"` + readMoreName + `"}`)}
+
+	if got := forcedToolName(req, tools); got != "" {
+		t.Fatalf("forced tool = %q, want none", got)
+	}
+}
+
+// Refusing every call for a tool agy cannot see would leave the model nothing to do.
+func TestForcedToolChoiceNamingAnUnlistedToolIsIgnored(t *testing.T) {
+	b := newBridge(t, nil)
+
+	calls := b.forcedTurn(t, map[string]any{"type": "tool", "name": "missing"}, userText("SCRIPT:lookups"))
+	if len(calls) != 1 || calls[0].name != "read_file" || calls[0].input != `{"n":0}` {
+		t.Fatalf("tool calls = %+v, want the first read_file", calls)
+	}
+}
+
 func TestParallelToolCallsLeaveAsOneMessage(t *testing.T) {
 	b := newBridge(t, nil)
 	first := userText("SCRIPT:tool2")

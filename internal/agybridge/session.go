@@ -198,6 +198,8 @@ type sessionSpec struct {
 	// conversation to the account it ran on before.
 	groups   []string
 	affinity string
+	// forcedTool is the tool the request's tool_choice names, "" for none.
+	forcedTool string
 	// retryable marks a request that carried no tool result: only such a
 	// fresh turn may move to another account after an early failure.
 	retryable bool
@@ -269,6 +271,11 @@ type session struct {
 	// denied counts agy permission requests answered cancelled.
 	denied atomic.Int64
 
+	// forced is the tool choice of the request the turn is working for, nil
+	// when it names no tool. A request sets it before agy can see its input, so
+	// no call made for it meets the choice of the request before.
+	forced atomic.Pointer[forcedChoice]
+
 	// textBytes counts the answer text agy has streamed in the session. A turn
 	// that ends with a denied request and no text at all is a failure.
 	textBytes atomic.Int64
@@ -281,8 +288,9 @@ type session struct {
 	relayedText atomic.Int64
 	answerFrom  atomic.Int64
 
-	// nudged marks a turn that ended with nothing for the client to read and
-	// was asked once more, in the same agy session, for a visible answer;
+	// nudged marks a turn that ended with nothing for the client to read, or
+	// without the call its request forced, and was asked once more for it in
+	// the same agy session;
 	// nudgeUnlogged is set with it and taken by the response carrying the
 	// nudge's output, the only one whose request line names it.
 	nudged        atomic.Bool
@@ -331,6 +339,88 @@ type session struct {
 	// failure is the first upstream failure of the session, already settled
 	// with the pool.
 	failure *failure
+}
+
+// maxForcedRounds bounds how often one request refuses what the model calls. A
+// round is one model response, however many calls it makes, so a model that
+// ignores the refusals gets its next calls handed out, and the client decides,
+// instead of spinning until the client times out.
+const maxForcedRounds = 3
+
+// forcedChoice is a tool_choice that names one tool. agy has no such setting:
+// the bridge refuses the model's calls to any other tool, which keeps the turn
+// going until the model makes the call the client asked for. The counts are
+// atomic because a request that lost its client may still read them for its log
+// line while the next one drives the session.
+type forcedChoice struct {
+	tool    string
+	rounds  atomic.Int64
+	refused atomic.Int64
+}
+
+// forceTool sets the tool choice of the request the session now works for; an
+// empty name lifts the one before.
+func (s *session) forceTool(name string) {
+	if name == "" {
+		s.forced.Store(nil)
+
+		return
+	}
+
+	s.forced.Store(&forcedChoice{tool: name})
+}
+
+// allowedCalls keeps the calls the request's tool choice lets out and refuses
+// the rest, whose refusals the model reads in the same turn. It returns none
+// when the whole round was refused.
+func (s *session) allowedCalls(calls []toolCall) []toolCall {
+	choice := s.forced.Load()
+	if choice == nil {
+		return calls
+	}
+
+	var allowed, ruledOut []toolCall
+
+	for _, call := range calls {
+		if call.name == choice.tool {
+			allowed = append(allowed, call)
+		} else {
+			ruledOut = append(ruledOut, call)
+		}
+	}
+
+	if len(allowed) == 0 {
+		if choice.rounds.Load() >= maxForcedRounds {
+			return calls
+		}
+
+		choice.rounds.Add(1)
+	}
+
+	for _, call := range ruledOut {
+		s.reg.answer(call.id, toolResult{
+			Text:    fmt.Sprintf("%s was not run: only %s may be called now. %s", call.name, choice.tool, askForTool(choice.tool)),
+			IsError: true,
+		})
+	}
+
+	choice.refused.Add(int64(len(ruledOut)))
+
+	return allowed
+}
+
+// askForTool tells the model to make the call the client is waiting for.
+func askForTool(name string) string {
+	return "Call " + name + " now with what you already know."
+}
+
+// forcedRefusals counts the calls refused for the request the session works for.
+func (s *session) forcedRefusals() int64 {
+	if choice := s.forced.Load(); choice != nil {
+		return choice.refused.Load()
+	}
+
+	return 0
 }
 
 // newSession prepares a session; ttl is how long it may stay parked.
@@ -782,6 +872,12 @@ func (s *session) drive(ctx context.Context, out responder, early <-chan time.Ti
 				return turnEnd{}, s.abandon(err)
 			}
 
+			// Checked here, not when the call arrives: a call left from the
+			// step before is caught, and parallel calls count as one round.
+			if calls = s.allowedCalls(calls); len(calls) == 0 {
+				continue
+			}
+
 			// Park before the response goes out, so the client's next
 			// request always finds the turn parked and its calls shown.
 			s.reg.show(calls)
@@ -904,6 +1000,19 @@ func (r *registry) drop(id string) {
 	defer r.mu.Unlock()
 
 	delete(r.calls, id)
+}
+
+// answer ends a held call with a result of the bridge's own.
+func (r *registry) answer(id string, result toolResult) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if call, ok := r.calls[id]; ok {
+		delete(r.calls, id)
+		// Buffered for the one result a call takes, and only an indexed call
+		// still waits for it.
+		call.result <- result
+	}
 }
 
 func (r *registry) show(calls []toolCall) {
@@ -1206,16 +1315,25 @@ func (srv *Server) converse(s *session, spec sessionSpec) (turnEnd, error) {
 	// replay. agy keeps the session's context, so the session is asked once
 	// more, in the client's own words, and its answer joins the same response.
 	// A refusal or a cancel agy folds into end_turn is its answer, not silence.
+	// A turn that ends while its request still waits for the one tool it named
+	// is asked for that call instead, whatever text it wrote.
 	used := result.Usage
+	followUp := ""
 
-	if result.StopReason == "end_turn" && s.visibleText.Load() == s.answerFrom.Load() {
+	if choice := s.forced.Load(); choice != nil {
+		followUp = askForTool(choice.tool)
+	} else if s.visibleText.Load() == s.answerFrom.Load() {
+		followUp = nudgeText
+	}
+
+	if result.StopReason == "end_turn" && followUp != "" {
 		s.nudged.Store(true)
 		s.nudgeUnlogged.Store(true)
 		s.nextPrompt(used)
 
 		nudge := map[string]any{
 			"sessionId": opened.SessionID,
-			"prompt":    textPrompt(nudgeText).forAgent(a.prompts),
+			"prompt":    textPrompt(followUp).forAgent(a.prompts),
 		}
 
 		result, mapped, err = s.prompt(a, nudge)
