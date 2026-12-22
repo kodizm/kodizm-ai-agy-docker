@@ -198,6 +198,8 @@ type sessionSpec struct {
 	// conversation to the account it ran on before.
 	groups   []string
 	affinity string
+	// forcedTool is the tool the request's tool_choice names, "" for none.
+	forcedTool string
 	// retryable marks a request that carried no tool result: only such a
 	// fresh turn may move to another account after an early failure.
 	retryable bool
@@ -269,6 +271,11 @@ type session struct {
 	// denied counts agy permission requests answered cancelled.
 	denied atomic.Int64
 
+	// forced is the tool choice of the request the turn is working for, nil
+	// when it names no tool. A request sets it before agy can see its input, so
+	// no call made for it meets the choice of the request before.
+	forced atomic.Pointer[forcedChoice]
+
 	// textBytes counts the answer text agy has streamed in the session. A turn
 	// that ends with a denied request and no text at all is a failure.
 	textBytes atomic.Int64
@@ -331,6 +338,64 @@ type session struct {
 	// failure is the first upstream failure of the session, already settled
 	// with the pool.
 	failure *failure
+}
+
+// maxForcedRefusals bounds the calls one request refuses. Each costs a model
+// call, so a model that ignores the refusals gets its next call handed out, and
+// the client decides, instead of spinning until the client times out.
+const maxForcedRefusals = 3
+
+// forcedChoice is a tool_choice that names one tool. agy has no such setting:
+// the bridge refuses the model's calls to any other tool, which keeps the turn
+// going until the model makes the call the client asked for.
+type forcedChoice struct {
+	tool    string
+	refused atomic.Int64
+}
+
+// forceTool sets the tool choice of the request the session now works for; an
+// empty name lifts the one before.
+func (s *session) forceTool(name string) {
+	if name == "" {
+		s.forced.Store(nil)
+
+		return
+	}
+
+	s.forced.Store(&forcedChoice{tool: name})
+}
+
+// refuseCall is the answer to a call the request's tool choice rules out, false
+// when the call may go to the client.
+func (s *session) refuseCall(name string) (toolResult, bool) {
+	choice := s.forced.Load()
+	if choice == nil || name == choice.tool {
+		return toolResult{}, false
+	}
+
+	// Parallel calls race here, so the count is taken before it is compared.
+	if choice.refused.Add(1) > maxForcedRefusals {
+		choice.refused.Add(-1)
+
+		return toolResult{}, false
+	}
+
+	return toolResult{
+		Text: fmt.Sprintf(
+			"%s was not run: only %s may be called now. Call %s with what you already know.",
+			name, choice.tool, choice.tool,
+		),
+		IsError: true,
+	}, true
+}
+
+// forcedRefusals counts the calls refused for the request the session works for.
+func (s *session) forcedRefusals() int64 {
+	if choice := s.forced.Load(); choice != nil {
+		return choice.refused.Load()
+	}
+
+	return 0
 }
 
 // newSession prepares a session; ttl is how long it may stay parked.

@@ -630,7 +630,9 @@ type requestLog struct {
 	tokenNearExpiry bool
 	orphans         int
 	denied          int64
-	clean           bool
+	// forcedRefused counts the calls refused because tool_choice named another tool.
+	forcedRefused int64
+	clean         bool
 	// cleanupFailed counts removals of agy's home that failed.
 	cleanupFailed int64
 	// agyUsage is agy's raw usage; reported is what the client was told, and
@@ -679,7 +681,7 @@ func (l *requestLog) write() {
 			"account=%s attempts=%d affinity=%s continued=%t nudged=%t extra=%t "+
 			"tools_grew=%t token_near_expiry=%t orphan_results=%d denied=%d clean=%t cleanup_failed=%d "+
 			"agy_tool_calls=%d agy_usage=in:%d,out:%d,cr:%d,cw:%d,th:%d,total:%d reported=in:%d,out:%d outcome=%q "+
-			"reason=%s body_bytes=%d system_bytes=%d prompt_bytes=%d shrunk=%t tool_choice=%q max_tokens=%d "+
+			"reason=%s body_bytes=%d system_bytes=%d prompt_bytes=%d shrunk=%t tool_choice=%q forced_refused=%d max_tokens=%d "+
 			"seconds=%.2f",
 		l.id, l.model, l.agyModel, l.level, l.messages, l.tools, l.scrubHits, l.session,
 		account, l.attempts, affinity, l.continued, l.nudged, l.extra,
@@ -688,7 +690,8 @@ func (l *requestLog) write() {
 		u.InputTokens, u.OutputTokens, u.CachedReadTokens, u.CachedWriteTokens, u.ThoughtTokens, u.TotalTokens,
 		reported.InputTokens, reported.OutputTokens,
 		l.outcome,
-		cmp.Or(l.reason, "-"), l.bodyBytes, l.systemBytes, l.promptBytes, l.shrunk, cmp.Or(l.toolChoice, "-"), l.maxTokens,
+		cmp.Or(l.reason, "-"), l.bodyBytes, l.systemBytes, l.promptBytes, l.shrunk,
+		cmp.Or(l.toolChoice, "-"), l.forcedRefused, l.maxTokens,
 		time.Since(l.started).Seconds(),
 	)
 }
@@ -824,6 +827,7 @@ func (srv *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	rl.denied += s.denied.Load() - deniedBefore
 	rl.cleanupFailed += s.cleanupFailed.Load()
 	rl.nudged = s.nudgeUnlogged.Swap(false)
+	rl.forcedRefused = s.forcedRefusals()
 
 	switch {
 	case errors.Is(err, errClientGone):
@@ -910,6 +914,7 @@ func (srv *Server) openTurn(ctx context.Context, req *messagesRequest, rl *reque
 	}
 
 	rl.tools = len(tools)
+	forced := forcedToolName(req, tools)
 
 	results, extra, err := toolResults(req.Messages)
 	if err != nil {
@@ -935,7 +940,7 @@ func (srv *Server) openTurn(ctx context.Context, req *messagesRequest, rl *reque
 			if err := endTurns(ctx, owners); err != nil {
 				return nil, err
 			}
-		} else if s, err := srv.resume(ctx, results); s != nil || err != nil {
+		} else if s, err := srv.resume(ctx, results, forced); s != nil || err != nil {
 			if s != nil {
 				rl.continued = true
 				rl.agyModel, rl.level = s.agyModel, s.level
@@ -961,11 +966,12 @@ func (srv *Server) openTurn(ctx context.Context, req *messagesRequest, rl *reque
 
 	model := srv.modelFor(req.Model)
 	spec := sessionSpec{
-		prompt:    rendered,
-		tools:     tools,
-		groups:    quotaGroups(model.id),
-		affinity:  affinityKey(system, tools, req.Messages),
-		retryable: len(results) == 0,
+		prompt:     rendered,
+		tools:      tools,
+		groups:     quotaGroups(model.id),
+		affinity:   affinityKey(system, tools, req.Messages),
+		forcedTool: forced,
+		retryable:  len(results) == 0,
 	}
 	spec.model, spec.level = model.agyID(requestLevel(req))
 	spec.system, rl.scrubHits = srv.scrub.apply(system)
@@ -1024,8 +1030,8 @@ func endTurns(ctx context.Context, sessions []*session) error {
 // resume hands the results to the parked turn they answer once it has a
 // slot again. Without a slot the turn stays parked and the client gets 529;
 // a nil session without error means the calls are gone and the caller
-// replays.
-func (srv *Server) resume(ctx context.Context, results []deliveredResult) (*session, error) {
+// replays. forced is the request's tool choice, "" for none.
+func (srv *Server) resume(ctx context.Context, results []deliveredResult, forced string) (*session, error) {
 	s, calls, ok := srv.reg.reserve(results)
 	if !ok {
 		return nil, nil
@@ -1048,6 +1054,8 @@ func (srv *Server) resume(ctx context.Context, results []deliveredResult) (*sess
 
 		return nil, nil
 	}
+
+	s.forceTool(forced)
 
 	for i, res := range results {
 		calls[i].result <- res.result
@@ -1116,6 +1124,7 @@ func (srv *Server) startSession(
 	s := newSession(srv.ctx, srv.reg, srv.slots, srv.cfg.PendingTTL)
 	s.agyModel, s.level, s.tools = spec.model, spec.level, toolNames(spec.tools)
 	s.lease, s.spec = lease, spec
+	s.forceTool(spec.forcedTool)
 
 	if err := s.acquireSlot(ctx, srv.cfg.SlotWait-time.Since(started)); err != nil {
 		s.cancel()

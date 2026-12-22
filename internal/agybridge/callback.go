@@ -69,6 +69,14 @@ func (srv *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A call the request's tool choice rules out never reaches the client: the
+	// model reads the refusal and goes on in the same turn.
+	if refusal, refused := s.refuseCall(body.Name); refused {
+		writeJSON(w, http.StatusOK, refusal)
+
+		return
+	}
+
 	callID, held, ok := srv.reg.hold(s)
 	if !ok {
 		writeJSON(w, http.StatusNotFound, toolResult{Text: "unknown session", IsError: true})

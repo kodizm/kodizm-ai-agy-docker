@@ -27,8 +27,9 @@ type messagesRequest struct {
 	// effort, and must not make the whole request a 400.
 	OutputConfig json.RawMessage `json:"output_config"`
 	Thinking     json.RawMessage `json:"thinking"`
-	// ToolChoice and MaxTokens are read for the request log only, so they stay
-	// raw too.
+	// ToolChoice stays raw too: only a choice that names one tool is enforced
+	// (forcedToolName), any other is logged. MaxTokens is read for the request
+	// log only.
 	ToolChoice json.RawMessage `json:"tool_choice"`
 	MaxTokens  json.RawMessage `json:"max_tokens"`
 }
@@ -45,6 +46,26 @@ func toolChoiceType(req *messagesRequest) string {
 
 	// A client string, so it is cut before it reaches the log.
 	return cmp.Or(choice.Type[:min(len(choice.Type), toolChoiceLogBytes)], "-")
+}
+
+// forcedToolName is the tool the request's tool_choice names, "" when it names
+// none or one that is not among tools: refusing every call for a tool agy
+// cannot see would leave the model nothing to do.
+func forcedToolName(req *messagesRequest, tools []mcpTool) string {
+	var choice struct {
+		Type string `json:"type"`
+		Name string `json:"name"`
+	}
+
+	if json.Unmarshal(req.ToolChoice, &choice) != nil || choice.Type != "tool" {
+		return ""
+	}
+
+	if !slices.ContainsFunc(tools, func(tool mcpTool) bool { return tool.Name == choice.Name }) {
+		return ""
+	}
+
+	return choice.Name
 }
 
 // toolChoiceLogBytes bounds the tool_choice type written to the request log.
