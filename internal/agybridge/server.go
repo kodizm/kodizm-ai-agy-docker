@@ -631,7 +631,7 @@ type requestLog struct {
 	orphans         int
 	denied          int64
 	// forcedRefused counts the calls refused because tool_choice named another tool.
-	forcedRefused int64
+	forcedRefused int
 	clean         bool
 	// cleanupFailed counts removals of agy's home that failed.
 	cleanupFailed int64
@@ -817,6 +817,7 @@ func (srv *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 
 		rl.denied += s.denied.Load() - deniedBefore
 		rl.cleanupFailed += s.cleanupFailed.Load()
+		rl.forcedRefused += s.forcedRefusals()
 		s, deniedBefore = next, 0
 		rl.useSession(s)
 		markAccount(w, s)
@@ -827,7 +828,7 @@ func (srv *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	rl.denied += s.denied.Load() - deniedBefore
 	rl.cleanupFailed += s.cleanupFailed.Load()
 	rl.nudged = s.nudgeUnlogged.Swap(false)
-	rl.forcedRefused = s.forcedRefusals()
+	rl.forcedRefused += s.forcedRefusals()
 
 	switch {
 	case errors.Is(err, errClientGone):

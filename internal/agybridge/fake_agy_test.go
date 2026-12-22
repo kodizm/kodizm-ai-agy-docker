@@ -930,6 +930,50 @@ func (f *fakeAgy) prompt(id json.RawMessage, prompt, script string, followUp boo
 		}
 
 		f.end(id, "end_turn", 20, 9)
+	case "lookburst":
+		// Five lookups in one model response, then the answer.
+		var wg sync.WaitGroup
+
+		for n := range 5 {
+			wg.Go(func() { f.callNamed("read_file", map[string]any{"n": n}) })
+		}
+
+		wg.Wait()
+		f.callNamed("answer", map[string]any{})
+		f.end(id, "end_turn", 20, 9)
+	case "straggler":
+		// The second of two parallel lookups lands after the bridge's batch window.
+		var wg sync.WaitGroup
+
+		wg.Go(func() { f.callNamed("read_file", map[string]any{"n": 0}) })
+		wg.Go(func() {
+			time.Sleep(batchWindow + 200*time.Millisecond)
+			f.callNamed("read_file", map[string]any{"n": 1})
+		})
+
+		wg.Wait()
+		f.callNamed("answer", map[string]any{})
+		f.end(id, "end_turn", 20, 9)
+	case "answerfirst":
+		f.callNamed("answer", map[string]any{})
+		f.callNamed("read_file", map[string]any{"n": 99})
+		f.end(id, "end_turn", 20, 9)
+	case "mixed":
+		var wg sync.WaitGroup
+
+		wg.Go(func() { f.callNamed("read_file", map[string]any{"n": 0}) })
+		wg.Go(func() { f.callNamed("answer", map[string]any{}) })
+		wg.Wait()
+		f.end(id, "end_turn", 20, 9)
+	case "prose":
+		// The answer as text; the tool only when the bridge asks for it.
+		if followUp {
+			f.callNamed("answer", map[string]any{"asked": prompt})
+		} else {
+			f.chunk("My verdict is dismiss.")
+		}
+
+		f.end(id, "end_turn", 20, 9)
 	case "thinkonly", "blankspace", "blanklines", "blankok":
 		// The model ends the turn with thoughts and at most whitespace, and answers in text when asked again.
 		if followUp {

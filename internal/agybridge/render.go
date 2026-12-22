@@ -61,7 +61,10 @@ func forcedToolName(req *messagesRequest, tools []mcpTool) string {
 		return ""
 	}
 
-	if !slices.ContainsFunc(tools, func(tool mcpTool) bool { return tool.Name == choice.Name }) {
+	// The bridge's own read_more is among tools, but the client never sees it.
+	if !slices.ContainsFunc(tools, func(tool mcpTool) bool {
+		return tool.Name == choice.Name && tool.Description != readMoreDescription
+	}) {
 		return ""
 	}
 
