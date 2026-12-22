@@ -349,12 +349,13 @@ const maxForcedRounds = 3
 
 // forcedChoice is a tool_choice that names one tool. agy has no such setting:
 // the bridge refuses the model's calls to any other tool, which keeps the turn
-// going until the model makes the call the client asked for. Only the request
-// driving the session touches the counts.
+// going until the model makes the call the client asked for. The counts are
+// atomic because a request that lost its client may still read them for its log
+// line while the next one drives the session.
 type forcedChoice struct {
 	tool    string
-	rounds  int
-	refused int
+	rounds  atomic.Int64
+	refused atomic.Int64
 }
 
 // forceTool sets the tool choice of the request the session now works for; an
@@ -389,11 +390,11 @@ func (s *session) allowedCalls(calls []toolCall) []toolCall {
 	}
 
 	if len(allowed) == 0 {
-		if choice.rounds == maxForcedRounds {
+		if choice.rounds.Load() >= maxForcedRounds {
 			return calls
 		}
 
-		choice.rounds++
+		choice.rounds.Add(1)
 	}
 
 	for _, call := range ruledOut {
@@ -403,7 +404,7 @@ func (s *session) allowedCalls(calls []toolCall) []toolCall {
 		})
 	}
 
-	choice.refused += len(ruledOut)
+	choice.refused.Add(int64(len(ruledOut)))
 
 	return allowed
 }
@@ -414,9 +415,9 @@ func askForTool(name string) string {
 }
 
 // forcedRefusals counts the calls refused for the request the session works for.
-func (s *session) forcedRefusals() int {
+func (s *session) forcedRefusals() int64 {
 	if choice := s.forced.Load(); choice != nil {
-		return choice.refused
+		return choice.refused.Load()
 	}
 
 	return 0

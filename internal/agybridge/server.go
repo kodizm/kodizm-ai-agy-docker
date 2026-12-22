@@ -617,7 +617,8 @@ type requestLog struct {
 	affinity  string
 	continued bool
 	// nudged marks the response carrying the answer to a nudge: its turn ended
-	// without visible text and was asked once more, in the same agy session.
+	// without visible text, or without the call its request forced, and was
+	// asked once more, in the same agy session.
 	nudged bool
 	// extra marks tool results replayed because media a held turn cannot take
 	// came beside or inside them.
@@ -631,7 +632,7 @@ type requestLog struct {
 	orphans         int
 	denied          int64
 	// forcedRefused counts the calls refused because tool_choice named another tool.
-	forcedRefused int
+	forcedRefused int64
 	clean         bool
 	// cleanupFailed counts removals of agy's home that failed.
 	cleanupFailed int64
